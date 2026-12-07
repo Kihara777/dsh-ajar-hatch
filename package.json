@@ -1,0 +1,15 @@
+{
+  "name": "@kihara777/dsh-ajar-hatch",
+  "version": "0.0.1",
+  "description": "ajar 的舱口 —— 主机：它验，它决定放不放行",
+  "type": "module",
+  "main": "src/host.js",
+  "files": ["src", "docs"],
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@kihara777/dsh-ajar-seam": "file:../dsh-ajar-seam",
+    "@currentspace/http3": "^1.0.0"
+  },
+  "scripts": { "test": "node --test \"test/**/*.test.js\"" }
+}
