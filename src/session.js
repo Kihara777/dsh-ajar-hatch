@@ -27,6 +27,8 @@ import {
   encodeResponse,
   errorBody,
   nodeBackend,
+  decodeHttpRequest,
+  encodeHttpResponse,
 } from '@kihara777/dsh-ajar-seam'
 
 /**
@@ -39,7 +41,7 @@ import {
  *   收到请求时调它。返回值会被包成一个成功的回应。
  * @param {(m: string) => void} [options.log]
  */
-export async function serveStream(stream, { staticKeyPair, onRequest, log = () => {} }) {
+export async function serveStream(stream, { staticKeyPair, onRequest, proxy, log = () => {} }) {
   const reader = new ChunkReader(stream)
 
   // ── ① 握手 ────────────────────────────────────────────────
@@ -84,7 +86,18 @@ export async function serveStream(stream, { staticKeyPair, onRequest, log = () =
 
     let response
     try {
-      const body = await onRequest(msg)
+      // **`http` 是内置的 op** —— 它把整个 webui 搬进这条通道。
+      // 其余 op 交给调用方：这一层不该规定上面有哪些动作。
+      let body
+      if (msg.op === 'http' && proxy !== undefined) {
+        const httpReq = decodeHttpRequest(msg.body ?? new Uint8Array(0))
+        const httpRes = await proxy.forward(httpReq)
+        body = encodeHttpResponse(httpRes)
+      } else if (msg.op === 'http') {
+        throw Object.assign(new Error('这台主机没有配转发目标'), { code: 'NO_PROXY' })
+      } else {
+        body = await onRequest(msg)
+      }
       response = encodeResponse({ id: msg.id, ok: true, body })
     } catch (e) {
       // **错误要能说清下一步** —— 见 seam 的 errors.js
