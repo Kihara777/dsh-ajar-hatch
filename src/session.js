@@ -59,6 +59,7 @@ export async function serveStream(stream, { staticKeyPair, onRequest, log = () =
     send: handshake.transport().send,
     receive: handshake.transport().receive,
     handshakeHash: handshake.handshakeHash,
+    backend: nodeBackend,
   })
 
   // ── ③ 消息 ────────────────────────────────────────────────
@@ -68,7 +69,7 @@ export async function serveStream(stream, { staticKeyPair, onRequest, log = () =
 
     let msg
     try {
-      msg = decodeMessage(layer.open(chunk))
+      msg = decodeMessage(await layer.open(chunk))
     } catch (e) {
       // **帧层或消息层不认，就断** —— 带着一条坏掉的通道继续跑，
       // 只会让后面的每一条都不可信。
@@ -94,6 +95,6 @@ export async function serveStream(stream, { staticKeyPair, onRequest, log = () =
         ...errorBody(code, e instanceof Error ? e.message : String(e)),
       })
     }
-    stream.write(encodeChunk(layer.seal(response)))
+    stream.write(encodeChunk(await layer.seal(response)))
   }
 }
