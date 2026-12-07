@@ -26,6 +26,7 @@ import {
   decodeMessage,
   encodeResponse,
   errorBody,
+  nodeBackend,
 } from '@kihara777/dsh-ajar-seam'
 
 /**
@@ -42,14 +43,14 @@ export async function serveStream(stream, { staticKeyPair, onRequest, log = () =
   const reader = new ChunkReader(stream)
 
   // ── ① 握手 ────────────────────────────────────────────────
-  const handshake = new Handshake({ role: 'responder', staticKeyPair })
+  const handshake = await new Handshake({ role: 'responder', staticKeyPair, backend: nodeBackend }).init()
 
   const first = await reader.readChunk()
   if (first === null) throw new Error('HANDSHAKE_TRUNCATED')
-  const clientPayload = handshake.read(first)
+  const clientPayload = await handshake.read(first)
   log('握手第一步')
 
-  const second = handshake.write(Buffer.alloc(0))
+  const second = await handshake.write(Buffer.alloc(0))
   stream.write(encodeChunk(second))
   log('握手完成')
 
