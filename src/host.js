@@ -44,6 +44,14 @@ export async function connectHost({
   publicKey,
   ca,
   rejectUnauthorized = true,
+  /**
+   * 空闲多久算断。
+   *
+   * **默认 30 秒太短了。** 主机这条连接是长期的：没人在用的时候它就闲着，
+   * 而 30 秒一到就被断，下一个人来的时候会看到 `HANDSHAKE_TRUNCATED`
+   * —— 实测踩过，而症状看起来像握手有 bug。
+   */
+  maxIdleTimeoutMs = 10 * 60_000,
   onStream,
   log = () => {},
 }) {
@@ -53,6 +61,7 @@ export async function connectHost({
     alpn: ['ajar-host/1'],
     ca,
     rejectUnauthorized,
+    maxIdleTimeoutMs,
   })
   log('已连上 lodge')
 
