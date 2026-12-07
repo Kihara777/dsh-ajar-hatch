@@ -84,16 +84,43 @@ export async function serveStream(stream, { staticKeyPair, onRequest, proxy, log
       continue
     }
 
+    // **`http` 走流式** —— dsh 的主事件流是 SSE，它永不结束。
+    // 所以头一到就先发出去，之后一块一块地跟着。
+    if (msg.op === 'http' && proxy !== undefined) {
+      const httpReq = decodeHttpRequest(msg.body ?? new Uint8Array(0))
+      try {
+        await proxy.forwardStream(
+          httpReq,
+          async (head) => {
+            // 第一块：头。**它带 more:true**，否则对面会以为到此为止
+            stream.write(encodeChunk(await layer.seal(encodeResponse({
+              id: msg.id, ok: true, more: true, body: encodeHttpResponse({ ...head, body: new Uint8Array(0) }),
+            }))))
+          },
+          async (chunk) => {
+            stream.write(encodeChunk(await layer.seal(encodeResponse({
+              id: msg.id, ok: true, more: true, body: chunk,
+            }))))
+          },
+        )
+        // 最后一块：**空 body 且 more:false** —— 到这里这条流才真的完了
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: true, body: new Uint8Array(0),
+        }))))
+      } catch (e) {
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false,
+          ...errorBody('INTERNAL', e instanceof Error ? e.message : String(e)),
+        }))))
+      }
+      continue
+    }
+
     let response
     try {
-      // **`http` 是内置的 op** —— 它把整个 webui 搬进这条通道。
       // 其余 op 交给调用方：这一层不该规定上面有哪些动作。
       let body
-      if (msg.op === 'http' && proxy !== undefined) {
-        const httpReq = decodeHttpRequest(msg.body ?? new Uint8Array(0))
-        const httpRes = await proxy.forward(httpReq)
-        body = encodeHttpResponse(httpRes)
-      } else if (msg.op === 'http') {
+      if (msg.op === 'http') {
         throw Object.assign(new Error('这台主机没有配转发目标'), { code: 'NO_PROXY' })
       } else {
         body = await onRequest(msg)

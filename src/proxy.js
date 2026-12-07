@@ -53,6 +53,44 @@ export function createProxy({ target, timeoutMs = 30_000 }) {
   }
 
   return {
+    /**
+     * **流式转发** —— 头先回，之后一块一块地来，直到上游结束。
+     *
+     * dsh 的主事件流是 SSE：它**永不结束**。所以这条路径不能是
+     * "收集完再返回" —— 那会让整个面板在第一次连接时就卡死。
+     *
+     * @param {{method: string, path: string, headers: object, body: Uint8Array}} req
+     * @param {(head: {status: number, headers: object}) => Promise<void>} onHead
+     * @param {(chunk: Uint8Array) => Promise<void>} onData
+     */
+    async forwardStream(req, onHead, onData) {
+      return await new Promise((resolve, reject) => {
+        const r = httpRequest({
+          ...base,
+          method: req.method,
+          path: req.path,
+          headers: forwardHeaders(req.headers),
+          timeout: timeoutMs,
+        }, (res) => {
+          void (async () => {
+            try {
+              await onHead({ status: res.statusCode ?? 502, headers: forwardHeaders(res.headers) })
+              for await (const chunk of res) {
+                await onData(new Uint8Array(chunk))
+              }
+              resolve()
+            } catch (e) {
+              reject(e)
+            }
+          })()
+        })
+        r.on('timeout', () => { r.destroy(new Error('UPSTREAM_TIMEOUT')) })
+        r.on('error', reject)
+        if (req.body !== undefined && req.body.length > 0) r.write(req.body)
+        r.end()
+      })
+    },
+
     /** @param {{method: string, path: string, headers: object, body: Uint8Array}} req */
     async forward(req) {
       return await new Promise((resolve, reject) => {
