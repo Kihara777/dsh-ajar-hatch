@@ -1,0 +1,98 @@
+/**
+ * 一条**浏览器连接**的主机侧。
+ *
+ * ## 顺序
+ *
+ * ```
+ * ① 握手        pqNoise NK —— hatch 是响应方,它在第一条回来的消息里被认证
+ * ② 帧          之后每一块都是一帧,序号 + AEAD
+ * ③ 消息        帧里装的是请求 / 回应
+ * ```
+ *
+ * **这三层都在 hatch 与 clicker 之间,而 lodge 一层都看不见。**
+ *
+ * ## 谁证明什么
+ *
+ * ```
+ * 握手      证明对端真的是那台主机(客户端侧) / 通道是新的(双方)
+ * 应用层    证明"你是本人" —— 由签名负责,不在这一层
+ * ```
+ */
+import {
+  Handshake,
+  RecordLayer,
+  ChunkReader,
+  encodeChunk,
+  decodeMessage,
+  encodeResponse,
+  errorBody,
+} from '@kihara777/dsh-ajar-seam'
+
+/**
+ * 服务一条进来的流。
+ *
+ * @param {object} stream            Node 双向流（QUIC 流）
+ * @param {object} options
+ * @param {{dh: object, kem: object}} options.staticKeyPair  主机静态密钥对
+ * @param {(req: object) => Promise<object>|object} options.onRequest
+ *   收到请求时调它。返回值会被包成一个成功的回应。
+ * @param {(m: string) => void} [options.log]
+ */
+export async function serveStream(stream, { staticKeyPair, onRequest, log = () => {} }) {
+  const reader = new ChunkReader(stream)
+
+  // ── ① 握手 ────────────────────────────────────────────────
+  const handshake = new Handshake({ role: 'responder', staticKeyPair })
+
+  const first = await reader.readChunk()
+  if (first === null) throw new Error('HANDSHAKE_TRUNCATED')
+  const clientPayload = handshake.read(first)
+  log('握手第一步')
+
+  const second = handshake.write(Buffer.alloc(0))
+  stream.write(encodeChunk(second))
+  log('握手完成')
+
+  // ── ② 帧 ──────────────────────────────────────────────────
+  const layer = new RecordLayer({
+    send: handshake.transport().send,
+    receive: handshake.transport().receive,
+    handshakeHash: handshake.handshakeHash,
+  })
+
+  // ── ③ 消息 ────────────────────────────────────────────────
+  for (;;) {
+    const chunk = await reader.readChunk()
+    if (chunk === null) return // 对端关掉了 —— 正常结束
+
+    let msg
+    try {
+      msg = decodeMessage(layer.open(chunk))
+    } catch (e) {
+      // **帧层或消息层不认，就断** —— 带着一条坏掉的通道继续跑，
+      // 只会让后面的每一条都不可信。
+      log(`断开：${e.message}`)
+      return
+    }
+
+    if (msg.kind !== 'request') {
+      log('收到回应而不是请求 —— 忽略（这一层不主动发请求）')
+      continue
+    }
+
+    let response
+    try {
+      const body = await onRequest(msg)
+      response = encodeResponse({ id: msg.id, ok: true, body })
+    } catch (e) {
+      // **错误要能说清下一步** —— 见 seam 的 errors.js
+      const code = typeof e?.code === 'string' ? e.code : 'INTERNAL'
+      response = encodeResponse({
+        id: msg.id,
+        ok: false,
+        ...errorBody(code, e instanceof Error ? e.message : String(e)),
+      })
+    }
+    stream.write(encodeChunk(layer.seal(response)))
+  }
+}
