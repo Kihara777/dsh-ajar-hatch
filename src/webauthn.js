@@ -107,6 +107,9 @@ export function parseAuthData(authData) {
     const credentialIdLength = dv.getUint16(53)
     out.credentialId = authData.subarray(55, 55 + credentialIdLength)
     const rest = authData.subarray(55 + credentialIdLength)
+    // **两种形状都要给**：验签要解开的对象，而**存盘要原始字节** ——
+    // 存了对象之后 `Buffer.from(object)` 会抛（实测）。
+    out.credentialPublicKeyBytes = rest
     out.credentialPublicKey = decodeCbor(rest)
   }
   return out
@@ -197,6 +200,7 @@ export function verifyRegistration({ clientDataJSON, attestationObject, expected
       ok: true,
       credentialId: Buffer.from(parsed.credentialId).toString('base64url'),
       publicKey: parsed.credentialPublicKey,
+      publicKeyBytes: parsed.credentialPublicKeyBytes,
       signCount: parsed.signCount,
     }
   } catch (e) {

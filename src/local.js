@@ -25,6 +25,10 @@
  * **注意：面板不监听 0.0.0.0。** 它不是给局域网用的，是给坐在这台机器前的人用的。
  */
 import { createServer } from 'node:http'
+import {
+  createChallengeStore, registrationOptions, authenticationOptions,
+  verifyRegistration, verifyAssertion,
+} from './webauthn.js'
 
 export const LOCAL_PAGE = `<!doctype html>
 <meta charset="utf-8">
@@ -99,12 +103,34 @@ refresh()
  * @param {string} [options.hostPublic] 主机的公钥（base64）—— 客户端要记住它
  * @param {(line: string) => void} [options.log]
  */
-export async function startLocalPanel({ pairing, hostPublic, host = '127.0.0.1', port = 0, log = () => {} }) {
-  const server = createServer((req, res) => {
+export async function startLocalPanel({
+  pairing, hostPublic, rpId = '127.0.0.1', port = 0,
+  // **不给 credentials 就当没有钥匙** —— 那是一条真实的降级路径，
+  // 而不是让调用方必须造一个空壳。
+  credentials = { has: false, record: null, publicKeyBytes: null, save() {}, updateSignCount() {} },
+  host = '127.0.0.1', log = () => {},
+}) {
+  const challenges = createChallengeStore()
+  // **授权只活 60 秒**：它是一个动作，不是一段会话。
+  let authorizedUntil = 0
+  const isAuthorized = () => Date.now() < authorizedUntil
+  const origin = () => `http://${host}:${server.address().port}`
+
+  const readJson = async (req) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return null }
+  }
+
+  const server = createServer(async (req, res) => {
+    // **`send` 要在 try 外面。** 放进去的话 catch 里就够不到它 ——
+    // 于是出错时响应永远不结束，客户端一直等（实测：整个判据挂住 120 秒）。
     const send = (code, body, type = 'application/json; charset=utf-8') => {
+      if (res.headersSent) return
       res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' })
       res.end(typeof body === 'string' ? body : JSON.stringify(body))
     }
+    try {
 
     if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
       return send(200, LOCAL_PAGE, 'text/html; charset=utf-8')
@@ -112,6 +138,11 @@ export async function startLocalPanel({ pairing, hostPublic, host = '127.0.0.1',
 
     // **只有这个端口能发码。** 中继那边没有这条路径，也不该有。
     if (req.method === 'POST' && req.url === '/api/issue') {
+      // **发码就是放行一个人。** 有钥匙之后，它必须先被按一次 ——
+      // 那是这一整套里「权威」与「位置」分开的地方。
+      if (credentials.has && !isAuthorized()) {
+        return send(403, { error: 'UNAUTHORIZED', detail: '先按一下你的钥匙' })
+      }
       const { code, expiresAt } = pairing.issue()
       log('发了一个码')
       return send(200, { code, expiresAt })
@@ -121,7 +152,91 @@ export async function startLocalPanel({ pairing, hostPublic, host = '127.0.0.1',
       return send(200, { keys: pairing.list(), hostPublic: hostPublic ?? null })
     }
 
+    // ── 那把钥匙 ────────────────────────────────────────────
+    if (req.method === 'GET' && req.url === '/api/state') {
+      return send(200, {
+        hasPasskey: credentials.has,
+        authorized: isAuthorized(),
+        keys: pairing.list(),
+        hostPublic: hostPublic ?? null,
+      })
+    }
+
+    if (req.method === 'POST' && req.url === '/api/register/options') {
+      // **注册只在还没有钥匙的时候开放。** 已经有了一把，再加一把等于
+      // 绕开"授权"这件事 —— 而那正是我们不想让人绕的。
+      if (credentials.has) return send(409, { error: '已经有一把钥匙了' })
+      const challenge = challenges.issue('register')
+      return send(200, {
+        publicKey: registrationOptions({
+          rpId, rpName: 'ajar', userName: 'host', challengeB64: challenge,
+          userId: Buffer.from('ajar-host').toString('base64url'),
+        }),
+      })
+    }
+
+    if (req.method === 'POST' && req.url === '/api/register/verify') {
+      const body = await readJson(req)
+      if (body === null) return send(400, { error: 'bad json' })
+      const verdict = verifyRegistration({
+        clientDataJSON: new Uint8Array(Buffer.from(body.clientDataJSON, 'base64')),
+        attestationObject: new Uint8Array(Buffer.from(body.attestationObject, 'base64')),
+        expectedChallenge: body.challenge,
+        expectedOrigin: origin(),
+        rpId,
+      })
+      // **挑战只能被消费一次** —— 不管验没验过
+      const challengeProblem = challenges.consume(body.challenge, 'register')
+      if (challengeProblem !== null) return send(400, { error: challengeProblem })
+      if (verdict.ok !== true) return send(400, { error: verdict.code })
+      credentials.save({
+        credentialId: verdict.credentialId,
+        publicKey: verdict.publicKeyBytes,
+        signCount: verdict.signCount,
+      })
+      log('注册了一把钥匙')
+      authorizedUntil = Date.now() + 60_000
+      return send(200, { ok: true })
+    }
+
+    if (req.method === 'POST' && req.url === '/api/auth/options') {
+      if (!credentials.has) return send(409, { error: '还没有钥匙' })
+      const challenge = challenges.issue('auth')
+      return send(200, {
+        publicKey: authenticationOptions({
+          rpId, challengeB64: challenge,
+          allowCredentials: [{ type: 'public-key', id: credentials.record.credentialId }],
+        }),
+      })
+    }
+
+    if (req.method === 'POST' && req.url === '/api/auth/verify') {
+      const body = await readJson(req)
+      if (body === null) return send(400, { error: 'bad json' })
+      const challengeProblem = challenges.consume(body.challenge, 'auth')
+      if (challengeProblem !== null) return send(400, { error: challengeProblem })
+      const verdict = verifyAssertion({
+        clientDataJSON: new Uint8Array(Buffer.from(body.clientDataJSON, 'base64')),
+        authenticatorData: new Uint8Array(Buffer.from(body.authenticatorData, 'base64')),
+        signature: new Uint8Array(Buffer.from(body.signature, 'base64')),
+        expectedChallenge: body.challenge,
+        expectedOrigin: origin(),
+        rpId,
+        publicKey: credentials.publicKeyBytes,
+        lastSignCount: credentials.record.signCount,
+      })
+      if (verdict.ok !== true) return send(400, { error: verdict.code })
+      credentials.updateSignCount(verdict.signCount)
+      authorizedUntil = Date.now() + 60_000
+      log('钥匙按了一次')
+      return send(200, { ok: true })
+    }
+
     send(404, { error: 'not found' })
+    } catch (e) {
+      log(`面板出错：${e.message}`)
+      send(500, { error: 'internal' })
+    }
   })
 
   await new Promise((resolve, reject) => {
