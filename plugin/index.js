@@ -1,37 +1,46 @@
 /**
- * **ajar 的本地面板 → dsh 侧栏里那个按钮的落点。**
+ * **ajar 的面板 —— 挂在 dsh 自己的 API 上。**
  *
- * ## 它只做一件事：把 hatch 的面板搬进 dsh
+ * ## 为什么不代理 hatch 的 8610
  *
- * hatch 的面板本来是一个**只听 127.0.0.1** 的端口（`AJAR_PANEL_PORT`）。
- * 本机用它没问题，但远程访问时它就是错的地址 —— 浏览器打开的
- * `127.0.0.1:8610` 是**浏览器那台机器**上的端口，不是服务器上的。
- *
- * 所以这一层把面板反向代理到 dsh 自己的路由下：浏览器访问的是
- * dsh 的 origin，由**服务器**去敲自己的 127.0.0.1。
- *
- * ## 代理会把「位置」那道门抹掉 —— 这是必须补的
- *
- * hatch 的面板只听回环地址，那本身就是一道门：**只有坐在这台机器前的人能发码**。
- * 一旦经过代理，hatch 看到的源地址永远是本机（代理在服务器上），
- * 于是那道门对「谁在访问」失效。
- *
- * 所以这一层自己判两件事，**在把请求转出去之前**：
+ * 第一版我把它写成反向代理：`/api/ajar/panel` 转给 `127.0.0.1:8610`。
+ * 那是错的形状 ——
  *
  * ```
- * 源地址是回环   （它本来就会是自己 —— 这条只挡掉直接打到 dsh 的外网连接）
- * Host 头是本机  **这条才是真的门**：外网域名打进来的请求一律 403
+ * hatch 的面板是个独立 HTTP 服务器，听一个端口
+ *         ↓ 插件把它代理进 dsh
+ * 两套界面、两条路径、两个真相：状态在 hatch 内存里，面板经代理读它
+ *         ↓ 而 hatch 与本插件读的是**同一批文件**
  * ```
  *
- * 拒绝时给一句能读的话，而不是 404 —— 面板打不开时最需要知道是"位置不对"，
- * 不是"页面不存在"。
+ * 正确做法是旧插件（`dsh-webauthn-host`）的形状：**面板就是 dsh 的一条路由**，
+ * handler 自己干活。而它要的状态从来不是"hatch 进程的内存"，是
+ * `AJAR_STATE_DIR` 里的几份文件 —— 那**本来就允许跨进程**
+ * （`pairing.js` 的注释写着：给了 `pendingPath` 就落盘，发码的进程与验码的
+ * 进程可以不是同一个）。
  *
- * ## 配置
+ * 所以这一层：
  *
  * ```
- * panelUrl    hatch 的面板地址（默认 http://127.0.0.1:8610）
+ * GET  /api/ajar/panel   面板那一页（发码、看名单）
+ * GET  /api/ajar/state   主机公钥 + 已绑定的钥匙
+ * POST /api/ajar/issue   发一个码（写 pending 文件 —— hatch 那边会读到）
  * ```
+ *
+ * **没有代理，也没有第二个端口。**
+ *
+ * ## 「位置」那道门
+ *
+ * 发码这件事只该发生在这台机器前。旧插件靠 `requireLoopback`，这里同样：
+ * 源地址是回环 **且** Host 头是本机，缺一条就 403。
+ *
+ * 为什么连 Host 头也要判：dsh 绑在 `harukax.lan` 上时，那个名字从别的机器
+ * 也解析得到 —— **它证明不了"坐在这台机器前"**。
  */
+import { loadOrCreateHostKey } from '../src/hostkey.js'
+import { createPairing } from '../src/pairing.js'
+import { encodePublic, base64Encode } from '@kihara777/dsh-ajar-seam'
+
 export const name = 'ajar'
 
 // **数组形态**（对象形态在这个版本上会永远 pending，2026-11-28 踩过四次）。
@@ -40,17 +49,73 @@ export const inject = ['connection', 'webServer']
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
+const PANEL = `<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ajar · 本机</title>
+<style>
+ :root{color-scheme:dark}
+ body{font:16px/1.7 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1.25rem;background:#111;color:#eee}
+ h1{font-size:1.4rem;margin-bottom:.25rem} .sub{color:#888;margin-top:0}
+ .card{background:#191919;border:1px solid #2a2a2a;border-radius:.75rem;padding:1.25rem;margin:1.25rem 0}
+ code{font:1.6rem/1 ui-monospace,monospace;letter-spacing:.3em;background:#000;padding:.6rem .8rem;border-radius:.5rem;display:inline-block}
+ button{font:15px system-ui;padding:.5rem 1.1rem;border-radius:.5rem;border:1px solid #444;background:#222;color:#eee;cursor:pointer}
+ .muted{color:#888;font-size:.9rem} .bad{color:#f66}
+</style>
+<h1>远程访问</h1>
+<p class="sub">绑定只在这台机器上发生 —— 那是位置，不是密码。</p>
+<div class="card">
+  <p class="muted">这台主机的公钥</p>
+  <div id="pub" class="muted" style="word-break:break-all;font:12px ui-monospace,monospace">…</div>
+</div>
+<div class="card">
+  <p>要放一个新的客户端进来，发一个码：</p>
+  <p><button id="issue">发码</button></p>
+  <div id="code"></div>
+  <p class="muted">码 5 分钟有效，一次性。把它填到那台设备的面板里。</p>
+</div>
+<div class="card">
+  <p class="muted">已经在名单上的钥匙</p>
+  <ul id="keys"></ul>
+</div>
+<script type="module">
+const $ = (id) => document.getElementById(id)
+const api = (p, init) => fetch('/api/ajar/' + p, init).then((r) => r.json())
+try {
+  const s = await api('state')
+  $('pub').textContent = s.hostPublic
+  $('keys').replaceChildren(...(s.keys.length === 0
+    ? [Object.assign(document.createElement('li'), { textContent: '（还没有 —— 这正是要发码的时候）' })]
+    : s.keys.map((k) => Object.assign(document.createElement('li'), { textContent: k.slice(0, 16) + '…' }))))
+} catch (e) { $('pub').textContent = '读不到：' + e.message }
+$('issue').addEventListener('click', async () => {
+  try {
+    const r = await api('issue', { method: 'POST' })
+    if (r.code === undefined) throw new Error(r.error ?? '没拿到码')
+    $('code').innerHTML = '<code>' + r.code + '</code><p class="muted">' + new Date(r.expiresAt).toLocaleTimeString() + ' 之前有效</p>'
+  } catch (e) { $('code').innerHTML = '<p class="bad">' + e.message + '</p>' }
+})
+</script>`
+
 export function apply(ctx, config = {}) {
   const webServer = ctx.webServer
-  const panelUrl = String(config.panelUrl ?? 'http://127.0.0.1:8610')
+  const stateDir = String(config.stateDir ?? '')
+  if (stateDir === '') {
+    // **不能静默用一个猜出来的目录** —— 读错目录的症状是「面板说还没有钥匙，
+    // 而客户端明明绑过」，那比不加载更难查。
+    console.error('[ajar] 缺 stateDir —— 插件不会加载。它在 dsh 配置的 config.stateDir 里。')
+    return
+  }
 
-  /**
-   * **位置的门。** 见文件头：代理之后 hatch 看不到真实来源，所以这里判。
-   *
-   * 只认两种 Host：`127.0.0.1` 与 `localhost`。dsh 绑在局域网名
-   * （`harukax.lan`）上时也会被挡 —— **这是故意的**，那个名字从别的机器
-   * 也解析得到，它证明不了"坐在这台机器前"。
-   */
+  const keyPair = loadOrCreateHostKey(stateDir)
+  const hostPublic = base64Encode(encodePublic(keyPair))
+  // **和 hatch 用同一份文件**：名单在 keys.json，码在 pending.json，
+  // 而那正是 pairing.js 允许"发码与验码不是同一个进程"的地方。
+  const pairing = createPairing({
+    storePath: `${stateDir}/keys.json`,
+    pendingPath: `${stateDir}/pending.json`,
+  })
+
   function isLocal(req) {
     const ip = req.socket?.remoteAddress ?? ''
     if (!LOOPBACK.has(ip)) return false
@@ -58,67 +123,41 @@ export function apply(ctx, config = {}) {
     return hostName === '127.0.0.1' || hostName === 'localhost'
   }
 
-  /** 面板页：只给本机。理由见上。 */
-  function denyIfRemote(req, res) {
-    if (isLocal(req)) return false
-    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end('ajar 的面板只在这台机器上打开 —— 绑定要发生在主机本地（那是位置，不是密码）。\n')
-    return true
-  }
-
-  /** 把一条请求转给 hatch 的面板。**逐字节转**，不改语义。 */
-  async function forward(req, res, path, { rewriteFetch = false } = {}) {
-    const target = new URL(path, panelUrl)
-    const init = { method: req.method, headers: {} }
-    const type = req.headers['content-type']
-    if (type !== undefined) init.headers['content-type'] = type
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
-      init.body = Buffer.concat(chunks)
-    }
-    const upstream = await fetch(target, init)
-    let body = Buffer.from(await upstream.arrayBuffer())
-    if (rewriteFetch) {
-      // 面板的脚本写的是 `/api/…`（它本来自己就是端点）。搬进 dsh 之后
-      // 那些路径落在 dsh 的 `/api` 下 —— 不改写就会打到 dsh 自己的接口。
-      body = Buffer.from(body.toString('utf8').replaceAll("fetch('/api/", "fetch('/api/ajar/"), 'utf8')
-    }
-    res.writeHead(upstream.status, {
-      'content-type': upstream.headers.get('content-type') ?? 'application/octet-stream',
-      'cache-control': 'no-store',
-    })
-    res.end(body)
-  }
-
-  function fail(res, e) {
-    // **面板不通时说清是哪一段不通** —— 「502」在浏览器里只是一片白。
-    res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(`ajar 的面板没在跑（${panelUrl}）：${e instanceof Error ? e.message : String(e)}\n`
-      + '先把它起起来：AJAR_PANEL_PORT=8610 AJAR_STATE_DIR=… ajar-hatch\n')
+  const json = (res, status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify(body))
   }
 
   const disposePanel = webServer.register({
     kind: 'exact',
     path: '/api/ajar/panel',
-    // **匿名**：跨站跳回来时浏览器不一定带 cookie（SameSite），
-    // 而这一页里没有秘密数据 —— 数据由页面再发请求拿。
+    // **匿名**：跨站跳回来时浏览器不一定带 cookie，而这一页里没有秘密数据。
     auth: 'anonymous',
     handler: (req, res) => {
-      if (denyIfRemote(req, res)) return
-      void forward(req, res, '/', { rewriteFetch: true }).catch((e) => fail(res, e))
+      if (!isLocal(req)) { res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('面板只在这台机器上打开。\n') }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(PANEL)
     },
   })
 
   const disposeApi = webServer.register({
     kind: 'prefix',
     path: '/api/ajar/',
-    // **要求登录**：这一层动的是「谁能进来」，不该匿名可达。
+    // **要求登录**：它能发码，等于能放一个新的客户端进来。
     auth: 'required',
     handler: (req, res) => {
-      if (denyIfRemote(req, res)) return
-      const sub = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/api\/ajar\//, '')
-      void forward(req, res, `/api/${sub}`).catch((e) => fail(res, e))
+      // **位置的门**：即使登录了，发码也只能在这台机器前。
+      // 少了这条，从远程隧道里也能给自己放行 —— 那这道门就没了。
+      if (!isLocal(req)) return json(res, 403, { error: '这一步只在这台机器上做' })
+      const p = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/api\/ajar\//, '')
+      if (p === 'state' && req.method === 'GET') {
+        return json(res, 200, { hostPublic, keys: pairing.list() })
+      }
+      if (p === 'issue' && req.method === 'POST') {
+        const { code, expiresAt } = pairing.issue()
+        return json(res, 200, { code, expiresAt })
+      }
+      return json(res, 404, { error: `没有这条：${req.method} /api/ajar/${p}` })
     },
   })
 
