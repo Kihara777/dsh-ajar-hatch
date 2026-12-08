@@ -135,26 +135,34 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  const disposeApi = webServer.register({
-    kind: 'prefix',
-    path: '/api/ajar/',
+  // **两条都用 exact。**
+  //
+  // 上一版是一条 `kind: 'prefix'` + `/api/ajar/`，而 `/api/ajar/state` 根本没进
+  // handler —— 浏览器拿到的是 dsh 自己的 `not found`，面板脚本把它当 JSON 解，
+  // 报出来是 `Unexpected token 'o'`。**状态码是 200 吗？不是，那是 404 的正文。**
+  // prefix 的匹配规则我没有把握，而 exact 这条已经被 `/api/ajar/panel` 证明通了。
+  const route = (path, handler) => webServer.register({
+    kind: 'exact',
+    path,
     // **要求登录**：它能发码，等于能放一个新的客户端进来。
     auth: 'required',
-    handler: (req, res) => {
-      const p = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/api\/ajar\//, '')
-      if (p === 'state' && req.method === 'GET') {
-        return json(res, 200, { hostPublic, keys: pairing.list() })
-      }
-      if (p === 'issue' && req.method === 'POST') {
-        const { code, expiresAt } = pairing.issue()
-        return json(res, 200, { code, expiresAt })
-      }
-      return json(res, 404, { error: `没有这条：${req.method} /api/ajar/${p}` })
-    },
+    handler,
+  })
+
+  const disposeState = route('/api/ajar/state', (req, res) => {
+    if (req.method !== 'GET') return json(res, 405, { error: '只接 GET' })
+    return json(res, 200, { hostPublic, keys: pairing.list() })
+  })
+
+  const disposeIssue = route('/api/ajar/issue', (req, res) => {
+    if (req.method !== 'POST') return json(res, 405, { error: '只接 POST' })
+    const { code, expiresAt } = pairing.issue()
+    return json(res, 200, { code, expiresAt })
   })
 
   ctx.effect?.(() => () => {
     disposePanel?.()
-    disposeApi?.()
+    disposeState?.()
+    disposeIssue?.()
   })
 }
