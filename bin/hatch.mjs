@@ -64,6 +64,7 @@ const panel = await startLocalPanel({
   // **那把钥匙的记录** —— 有它之后，发码要先按一下。
   credentials,
   hostPublic: base64Encode(encodePublic(staticKeyPair)),
+  hostId: need('AJAR_HOST_ID'),
   port: Number(process.env.AJAR_PANEL_PORT ?? 0),
   log,
 })

@@ -225,7 +225,13 @@ export async function startLocalPanel({
    * 而 `localhost` 是例外：规范上它被当作域名，所以面板要用
    * `http://localhost:PORT` 打开，而不是 `http://127.0.0.1:PORT`。
    */
-  pairing, hostPublic, rpId = 'localhost', port = 0,
+  pairing, hostPublic,
+  /**
+   * **客户端拿它拼连接路径**（`/api/ajar/connect/<hostId>`）。
+   * 库按注册时的 path 分流会话，所以「连哪一台」只能写进 path。
+   */
+  hostId = null,
+  rpId = 'localhost', port = 0,
   // **不给 credentials 就当没有钥匙** —— 那是一条真实的降级路径，
   // 而不是让调用方必须造一个空壳。
   credentials = { has: false, record: null, publicKeyBytes: null, save() {}, updateSignCount() {} },
@@ -280,11 +286,13 @@ export async function startLocalPanel({
 
     // ── 那把钥匙 ────────────────────────────────────────────
     if (req.method === 'GET' && req.url === '/api/state') {
+      // **hostId 也要给** —— 客户端拿它拼连接路径（`/api/ajar/connect/<hostId>`）。
       return send(200, {
         hasPasskey: credentials.has,
         authorized: isAuthorized(),
         keys: pairing.list(),
         hostPublic: hostPublic ?? null,
+        hostId,
       })
     }
 
