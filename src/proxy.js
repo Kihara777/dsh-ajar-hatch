@@ -28,12 +28,32 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ])
 
-function forwardHeaders(headers) {
+/**
+ * 转过去的头。
+ *
+ * ## `Origin` 与 `Referer` 要**改成上游自己**
+ *
+ * 浏览器对 `<script type="module">` 发的是 CORS 请求，会带
+ * `Origin: https://<中继域名>`。而 dsh 会拿它和自己的 authority 比 ——
+ * 对不上就 **403**，于是主 bundle 一个都下不来，页面永远是空的。
+ *
+ * 实测踩过：`/plugins/*` 全 200，而 `/assets/*` 全 403，正文是 `Forbidden`。
+ *
+ * 反向代理本来就该这么做：**让上游以为请求是直接发给它的。**
+ */
+function forwardHeaders(headers, selfOrigin) {
   const out = {}
   for (const [k, v] of Object.entries(headers)) {
     if (HOP_BY_HOP.has(k.toLowerCase())) continue
     if (v === undefined) continue
     out[k] = v
+  }
+  if (selfOrigin !== null) {
+    if (out.origin !== undefined) out.origin = selfOrigin
+    if (out.referer !== undefined) {
+      // referer 是个 URL，只换掉它的 origin 部分
+      try { out.referer = selfOrigin + new URL(out.referer).pathname } catch { /* 不是合法 URL：原样留着 */ }
+    }
   }
   return out
 }
@@ -51,6 +71,7 @@ export function createProxy({ target, timeoutMs = 30_000 }) {
     host: url.hostname,
     port: url.port === '' ? 80 : Number(url.port),
   }
+  const selfOrigin = url.origin
 
   return {
     /**
@@ -69,7 +90,7 @@ export function createProxy({ target, timeoutMs = 30_000 }) {
           ...base,
           method: req.method,
           path: req.path,
-          headers: forwardHeaders(req.headers),
+          headers: forwardHeaders(req.headers, selfOrigin),
           timeout: timeoutMs,
         }, (res) => {
           void (async () => {
@@ -98,7 +119,7 @@ export function createProxy({ target, timeoutMs = 30_000 }) {
           ...base,
           method: req.method,
           path: req.path,
-          headers: forwardHeaders(req.headers),
+          headers: forwardHeaders(req.headers, selfOrigin),
           timeout: timeoutMs,
         }, (res) => {
           const chunks = []
@@ -106,7 +127,7 @@ export function createProxy({ target, timeoutMs = 30_000 }) {
           res.on('end', () => {
             resolve({
               status: res.statusCode ?? 502,
-              headers: forwardHeaders(res.headers),
+              headers: forwardHeaders(res.headers, null),
               body: new Uint8Array(Buffer.concat(chunks)),
             })
           })
