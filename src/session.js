@@ -26,6 +26,7 @@ import {
   decodeMessage,
   encodeResponse,
   errorBody,
+  decodePairing,
   nodeBackend,
   decodeHttpRequest,
   encodeHttpResponse,
@@ -42,7 +43,7 @@ import {
  * @param {(m: string) => void} [options.log]
  */
 export async function serveStream(stream, {
-  staticKeyPair, onRequest, proxy, authenticator, log = () => {},
+  staticKeyPair, onRequest, proxy, authenticator, pairing, log = () => {},
 }) {
   const reader = new ChunkReader(stream)
 
@@ -72,19 +73,47 @@ export async function serveStream(stream, {
   // 否则「验了但晚了一步」等于没验。
   let clientId = null
   if (authenticator !== undefined) {
-    const firstMsg = await reader.readChunk()
-    if (firstMsg === null) return
     let proof
-    try {
-      const msg = decodeMessage(await layer.open(firstMsg))
-      if (msg.op !== 'auth') throw new Error('AUTH_FIRST')
+    // **先看第一条是什么。** `pair` 是唯一允许在验身份之前出现的动作 ——
+    // 而它本身要一个只有本机能给出的码。
+    for (;;) {
+      const firstMsg = await reader.readChunk()
+      if (firstMsg === null) return
+      let msg
+      try {
+        msg = decodeMessage(await layer.open(firstMsg))
+      } catch (e) {
+        log(`第一条解不开：${e.message}`)
+        return
+      }
+
+      if (msg.op === 'pair' && pairing !== undefined) {
+        let outcome
+        try {
+          const { code, publicKey } = decodePairing(msg.body ?? new Uint8Array(0))
+          outcome = pairing.redeem(code, publicKey)
+        } catch (e) {
+          outcome = { ok: false, code: e.message }
+        }
+        log(outcome.ok ? '绑定成功' : `绑定失败：${outcome.code}`)
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: outcome.ok, ...(outcome.ok ? {} : errorBody('REJECTED', outcome.code)),
+          ...(outcome.ok ? { body: new Uint8Array(0) } : { raw: outcome.code }),
+        }))))
+        // **绑完之后这条连接不能继续用** —— 它自己还没验过身份。
+        // 让客户端重新连一次，那时它就在名单上了。
+        return
+      }
+
+      if (msg.op !== 'auth') {
+        log('第一条不是身份 —— 断开')
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false, ...errorBody('UNAUTHENTICATED', 'AUTH_FIRST'),
+        }))))
+        return
+      }
       proof = msg.body ?? new Uint8Array(0)
-    } catch (e) {
-      log(`第一条不是身份：${e.message}`)
-      stream.write(encodeChunk(await layer.seal(encodeResponse({
-        id: 0, ok: false, ...errorBody('UNAUTHENTICATED', e.message),
-      }))))
-      return
+      break
     }
     const verdict = authenticator.verifyProof(handshake.handshakeHash, proof)
     if (verdict.ok !== true) {

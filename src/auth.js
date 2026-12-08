@@ -37,12 +37,44 @@ function toKeyObject(raw) {
  * @param {string[]} options.allowed  被授权的公钥（base64）。**空 = 谁都不许。**
  * @param {string} [options.statePath] 序号落在哪。不给就是只活在这个进程里。
  */
-export function createAuthenticator({ allowed, statePath, log = () => {} }) {
-  if (!Array.isArray(allowed)) throw new Error('AUTH_ALLOWED_REQUIRED')
-  const keys = new Map()
-  for (const b64 of allowed) {
+export function createAuthenticator({ allowed, allow, statePath, log = () => {} }) {
+  /**
+   * 名单可能有两种给法：
+   *
+   * ```
+   * allowed: [...]      固定的几张
+   * allow: (b64) => …   活的 —— 绑定之后立刻生效的那种
+   * ```
+   *
+   * **活的那种是主路径**：绑定了就该马上能用，而不是等重启。
+   */
+  const staticKeys = new Map()
+  if (allowed !== undefined) {
+    if (!Array.isArray(allowed)) throw new Error('AUTH_ALLOWED_REQUIRED')
+    for (const b64 of allowed) {
+      const raw = Buffer.from(b64, 'base64')
+      staticKeys.set(b64, { raw, keyObject: toKeyObject(raw) })
+    }
+  }
+  if (allow === undefined && allowed === undefined) throw new Error('AUTH_ALLOWED_REQUIRED')
+
+  /** 按公钥取一个能验签的 keyObject。**动态名单边验边建。** */
+  const keyCache = new Map()
+  function lookup(b64) {
+    const fixed = staticKeys.get(b64)
+    if (fixed !== undefined) return fixed
+    if (allow === undefined || allow(b64) !== true) return undefined
+    const cached = keyCache.get(b64)
+    if (cached !== undefined) return cached
     const raw = Buffer.from(b64, 'base64')
-    keys.set(b64, { raw, keyObject: toKeyObject(raw) })
+    let entry
+    try {
+      entry = { raw, keyObject: toKeyObject(raw) }
+    } catch {
+      return undefined
+    }
+    keyCache.set(b64, entry)
+    return entry
   }
 
   /** 公钥(base64) → 见过的最大序号 */
@@ -72,7 +104,7 @@ export function createAuthenticator({ allowed, statePath, log = () => {} }) {
   return {
     /** 名单里有没有这把钥匙 —— 只看它，不看签名。 */
     isAllowed(rawPublicKey) {
-      return keys.has(Buffer.from(rawPublicKey).toString('base64'))
+      return lookup(Buffer.from(rawPublicKey).toString('base64')) !== undefined
     },
 
     /**
@@ -89,7 +121,7 @@ export function createAuthenticator({ allowed, statePath, log = () => {} }) {
       }
 
       const id = Buffer.from(proof.publicKey).toString('base64')
-      const entry = keys.get(id)
+      const entry = lookup(id)
       // **不在名单上就是不在。** 不因为签名"看起来对"而放行。
       if (entry === undefined) return { ok: false, code: 'UNKNOWN_CLIENT' }
 
