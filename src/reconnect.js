@@ -17,6 +17,23 @@
  * 于是 hatch 会一直挂着，日志里既不报错、也不重连。
  *
  * 在 VPS 上这不是理论问题：中继升级一次，所有主机就得手动重启一遍。
+ *
+ * ## 验到哪为止（2026-12-08 实测，两臂）
+ *
+ * ```
+ * 中继收 SIGTERM（部署重启走这条路）  +0s 就发现 → 立刻重连   ✓
+ * 中继被 SIGKILL（对端突然消失）      45 秒内零反应，也不重连  ✗
+ * ```
+ *
+ * 后半不是这一层的错：QUIC 没有 idle-timeout 时，**对端消失不会被察觉** ——
+ * 而 `@fails-components/webtransport` 没有把这个参数露出来（查过 node_modules）。
+ * 要盖住它得加**应用层心跳**，那是一次协议变更，还没做。
+ *
+ * **所以：拔网、断电、进程被 -9 这三种故障下，hatch 会安静地挂着。**
+ * 部署重启（systemctl restart / k8s rollout 都是 SIGTERM）不受影响。
+ *
+ * 顺带一条读数：中继不在时，一次重连要等 **30 秒**才超时
+ * （`QUIC connect timed out after 30000 ms`）—— 加上退避，重新连上要约半分钟。
  */
 export async function reconnectLoop({
   connect,
