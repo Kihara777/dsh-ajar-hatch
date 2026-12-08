@@ -54,13 +54,24 @@ function startEchoServer() {
       socket.on('error', () => {})
     })
     server.listen(0, '127.0.0.1', () => {
-      resolve({ server, port: server.address().port, get handle() { return handle } })
+      resolve({
+        port: server.address().port,
+        get handle() { return handle },
+        // **升级过的连接必须自己断掉。** `server.close()` 只关监听口，
+        // 而 ws 那条 socket 已经被 upgrade 接管 —— 它开着，进程就不退出。
+        // 症状特别坏：**四条判据全过，而 `npm test` 永远给不出结论**（实测挂了 100 秒）。
+        stop() {
+          handle?.socket?.destroy()
+          server.closeAllConnections?.()
+          server.close()
+        },
+      })
     })
   })
 }
 
 test('**连上、发一帧、收回一帧**', async () => {
-  const { server, port } = await startEchoServer()
+  const { port, stop } = await startEchoServer()
   const frames = []
   const s = openSocket(`ws://127.0.0.1:${port}/echo`, {
     onMessage: (f) => frames.push(f),
@@ -79,23 +90,23 @@ test('**连上、发一帧、收回一帧**', async () => {
     assert.equal(utf8Decode(frames[0].data), 'ping')
   } finally {
     s.close()
-    server.close()
+    stop()
   }
 })
 
 test('**按 id 找得到那条** —— ws-send 靠它', async () => {
-  const { server, port } = await startEchoServer()
+  const { port, stop } = await startEchoServer()
   const s = openSocket(`ws://127.0.0.1:${port}/e`, { onMessage: () => {}, onClose: () => {} })
   try {
     await s.ready
     assert.equal(socketById(s.id)?.id, s.id)
   } finally {
-    s.close(); server.close()
+    s.close(); stop()
   }
 })
 
 test('**关掉之后表里就没有了** —— 否则会漏', async () => {
-  const { server, port } = await startEchoServer()
+  const { port, stop } = await startEchoServer()
   const s = openSocket(`ws://127.0.0.1:${port}/e`, { onMessage: () => {}, onClose: () => {} })
   await s.ready
   const before = socketCount()
@@ -103,7 +114,7 @@ test('**关掉之后表里就没有了** —— 否则会漏', async () => {
   await new Promise((r) => setTimeout(r, 200))
   assert.equal(socketCount(), before - 1)
   assert.equal(socketById(s.id), undefined)
-  server.close()
+  stop()
 })
 
 test('**连不上要明确失败** —— 不是"等一会儿再说"', async () => {
