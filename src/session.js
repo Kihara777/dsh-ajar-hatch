@@ -27,10 +27,12 @@ import {
   encodeResponse,
   errorBody,
   decodePairing,
+  decodeWsOpen, decodeWsFrame, decodeWsClose, encodeWsFrame,
   nodeBackend,
   decodeHttpRequest,
   encodeHttpResponse,
 } from '@kihara777/dsh-ajar-seam'
+import { openSocket, socketById } from './websocket.js'
 
 /**
  * 服务一条进来的流。
@@ -147,6 +149,93 @@ export async function serveStream(stream, {
 
     if (msg.kind !== 'request') {
       log('收到回应而不是请求 —— 忽略（这一层不主动发请求）')
+      continue
+    }
+
+    // ── WebSocket ──────────────────────────────────────────
+    // **Service Worker 拦不到它**，所以浏览器那边把 window.WebSocket 换掉了，
+    // 帧从这儿走。见 docs/KNOWN-LEAK.md。
+    if (msg.op === 'ws-open' && proxy !== undefined) {
+      let target
+      try {
+        target = decodeWsOpen(msg.body ?? new Uint8Array(0))
+      } catch (e) {
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false, ...errorBody('REJECTED', e.message),
+        }))))
+        continue
+      }
+      let sock
+      try {
+        sock = openSocket(target.url, {
+          onMessage: (frame) => {
+            // **一帧一条回应，都带 more:true** —— 直到它关
+            void (async () => {
+              stream.write(encodeChunk(await layer.seal(encodeResponse({
+                id: msg.id, ok: true, more: true, body: encodeWsFrame({ socket: sock.id, ...frame }),
+              }))))
+            })()
+          },
+          onClose: (code, reason) => {
+            void (async () => {
+              stream.write(encodeChunk(await layer.seal(encodeResponse({
+                id: msg.id, ok: true, body: new Uint8Array(0),
+              }))))
+              log(`ws 关了：${code} ${reason}`)
+            })()
+          },
+          log,
+        })
+      } catch (e) {
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false, ...errorBody('INTERNAL', e.message),
+        }))))
+        continue
+      }
+      // **先把 id 回过去**，浏览器要拿它做后续的 ws-send
+      stream.write(encodeChunk(await layer.seal(encodeResponse({
+        id: msg.id, ok: true, more: true,
+        body: encodeWsFrame({ socket: sock.id, kind: 'text', data: new Uint8Array(0) }),
+      }))))
+      try {
+        await sock.ready
+      } catch (e) {
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false, ...errorBody('UPSTREAM_UNREACHABLE', e.message),
+        }))))
+      }
+      continue
+    }
+
+    if (msg.op === 'ws-send' && proxy !== undefined) {
+      try {
+        const { socket, kind, data } = decodeWsFrame(msg.body ?? new Uint8Array(0))
+        const sock = socketById(socket)
+        if (sock === undefined) throw new Error('NO_SUCH_SOCKET')
+        sock.send({ kind, data })
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: true, body: new Uint8Array(0),
+        }))))
+      } catch (e) {
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false, ...errorBody('REJECTED', e.message),
+        }))))
+      }
+      continue
+    }
+
+    if (msg.op === 'ws-close' && proxy !== undefined) {
+      try {
+        const { socket, code, reason } = decodeWsClose(msg.body ?? new Uint8Array(0))
+        socketById(socket)?.close(code, reason)
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: true, body: new Uint8Array(0),
+        }))))
+      } catch (e) {
+        stream.write(encodeChunk(await layer.seal(encodeResponse({
+          id: msg.id, ok: false, ...errorBody('REJECTED', e.message),
+        }))))
+      }
       continue
     }
 
