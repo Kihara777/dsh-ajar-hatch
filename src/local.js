@@ -79,6 +79,16 @@ export const LOCAL_PAGE = `<!doctype html>
 
 <script type="module">
 const $ = (id) => document.getElementById(id)
+
+// **WebAuthn 只认域名，不认 IP。** 而从 127.0.0.1 打进来是很自然的动作，
+// 所以在这里说清楚，而不是让他在点按钮时看到一句 "invalid domain"。
+if (location.hostname !== 'localhost') {
+  const note = document.createElement('p')
+  note.className = 'bad'
+  note.textContent = '这把钥匙要用 http://localhost:' + location.port + '/ 打开 —— '
+    + 'WebAuthn 不认 IP 地址作 RP ID。'
+  document.body.prepend(note)
+}
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
 const unb64 = (str) => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
 
@@ -123,8 +133,14 @@ $('register').addEventListener('click', async () => {
   try {
     const opts = await (await fetch('/api/register/options', { method: 'POST' })).json()
     if (opts.publicKey === undefined) return fail('发不出选项：' + (opts.error ?? '未知'))
+    // **先把原始 challenge 存下来** —— 下面会把它换成字节，
+    // 而要回传的是原始那串 base64url。原地改的话，opts.publicKey
+    // 和 pk 是同一个对象，回传时拿到的就是字节了（实测：UNKNOWN_CHALLENGE）。
+    //
+    // 注意：这一段在模板串里，**注释中不能出现反引号** —— 它会截断整个页面。
+    const challengeB64 = opts.publicKey.challenge
     const pk = opts.publicKey
-    pk.challenge = unb64(pk.challenge)
+    pk.challenge = unb64(challengeB64)
     pk.user.id = unb64(pk.user.id)
 
     const cred = await navigator.credentials.create({ publicKey: pk })
@@ -133,7 +149,7 @@ $('register').addEventListener('click', async () => {
     const res = await fetch('/api/register/verify', {
       method: 'POST',
       body: JSON.stringify({
-        challenge: opts.publicKey.challenge,
+        challenge: challengeB64,
         clientDataJSON: b64(cred.response.clientDataJSON),
         attestationObject: b64(cred.response.attestationObject),
       }),
@@ -151,8 +167,9 @@ $('assert').addEventListener('click', async () => {
   try {
     const opts = await (await fetch('/api/auth/options', { method: 'POST' })).json()
     if (opts.publicKey === undefined) return fail('发不出选项：' + (opts.error ?? '未知'))
+    const challengeB64 = opts.publicKey.challenge
     const pk = opts.publicKey
-    pk.challenge = unb64(pk.challenge)
+    pk.challenge = unb64(challengeB64)
     pk.allowCredentials = (pk.allowCredentials ?? []).map((c) => ({ ...c, id: unb64(c.id) }))
 
     const cred = await navigator.credentials.get({ publicKey: pk })
@@ -161,7 +178,7 @@ $('assert').addEventListener('click', async () => {
     const res = await fetch('/api/auth/verify', {
       method: 'POST',
       body: JSON.stringify({
-        challenge: opts.publicKey.challenge,
+        challenge: challengeB64,
         clientDataJSON: b64(cred.response.clientDataJSON),
         authenticatorData: b64(cred.response.authenticatorData),
         signature: b64(cred.response.signature),
@@ -199,7 +216,16 @@ refresh()
  * @param {(line: string) => void} [options.log]
  */
 export async function startLocalPanel({
-  pairing, hostPublic, rpId = '127.0.0.1', port = 0,
+  /**
+   * **RP ID 必须是域名，不能是 IP。**
+   *
+   * WebAuthn 的 RP ID 要求是 origin 的有效域名后缀，而**IP 地址不是域名** ——
+   * 浏览器直接回 `This is an invalid domain.`（实测）。
+   *
+   * 而 `localhost` 是例外：规范上它被当作域名，所以面板要用
+   * `http://localhost:PORT` 打开，而不是 `http://127.0.0.1:PORT`。
+   */
+  pairing, hostPublic, rpId = 'localhost', port = 0,
   // **不给 credentials 就当没有钥匙** —— 那是一条真实的降级路径，
   // 而不是让调用方必须造一个空壳。
   credentials = { has: false, record: null, publicKeyBytes: null, save() {}, updateSignCount() {} },
@@ -209,7 +235,12 @@ export async function startLocalPanel({
   // **授权只活 60 秒**：它是一个动作，不是一段会话。
   let authorizedUntil = 0
   const isAuthorized = () => Date.now() < authorizedUntil
-  const origin = () => `http://${host}:${server.address().port}`
+  // **期望的 origin 从请求本身来。** 用户可能从 localhost 或 127.0.0.1 打进来，
+  // 而 clientData.origin 记的是他实际用的那个 —— 猜会猜错。
+  const originOf = (req) => {
+    const hostHeader = req.headers.host
+    return hostHeader === undefined ? null : `http://${hostHeader}`
+  }
 
   const readJson = async (req) => {
     const chunks = []
@@ -277,12 +308,12 @@ export async function startLocalPanel({
         clientDataJSON: new Uint8Array(Buffer.from(body.clientDataJSON, 'base64')),
         attestationObject: new Uint8Array(Buffer.from(body.attestationObject, 'base64')),
         expectedChallenge: body.challenge,
-        expectedOrigin: origin(),
+        expectedOrigin: originOf(req),
         rpId,
       })
       // **挑战只能被消费一次** —— 不管验没验过
       const challengeProblem = challenges.consume(body.challenge, 'register')
-      if (challengeProblem !== null) return send(400, { error: challengeProblem })
+      if (challengeProblem !== null) { log(); return send(400, { error: challengeProblem }) }
       if (verdict.ok !== true) return send(400, { error: verdict.code })
       credentials.save({
         credentialId: verdict.credentialId,
@@ -309,13 +340,13 @@ export async function startLocalPanel({
       const body = await readJson(req)
       if (body === null) return send(400, { error: 'bad json' })
       const challengeProblem = challenges.consume(body.challenge, 'auth')
-      if (challengeProblem !== null) return send(400, { error: challengeProblem })
+      if (challengeProblem !== null) { log(); return send(400, { error: challengeProblem }) }
       const verdict = verifyAssertion({
         clientDataJSON: new Uint8Array(Buffer.from(body.clientDataJSON, 'base64')),
         authenticatorData: new Uint8Array(Buffer.from(body.authenticatorData, 'base64')),
         signature: new Uint8Array(Buffer.from(body.signature, 'base64')),
         expectedChallenge: body.challenge,
-        expectedOrigin: origin(),
+        expectedOrigin: originOf(req),
         rpId,
         publicKey: credentials.publicKeyBytes,
         lastSignCount: credentials.record.signCount,

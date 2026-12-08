@@ -7,7 +7,8 @@
 import { generateKeyPairSync, sign, createHash } from 'node:crypto'
 import { signedBytes } from '../../src/webauthn.js'
 
-export const RP_ID = '127.0.0.1'
+// **不是 127.0.0.1** —— WebAuthn 只认域名，而 IP 不是域名（实测）
+export const RP_ID = 'localhost'
 export const ORIGIN = 'http://127.0.0.1:8601'
 
 /** 手搓一个 CBOR map —— 只够 COSE 公钥用。 */

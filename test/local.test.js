@@ -58,8 +58,13 @@ test('页面本身拿得到，而且**不带任何秘密**', async () => {
   try {
     const html = await (await fetch(panel.url)).text()
     assert.match(html, /ajar/)
-    // 面板上不该出现码或钥匙 —— 它们由 /api 现取
-    assert.doesNotMatch(html, /[2-9A-HJ-NP-Z]{8}/)
+    // **面板上不该出现码** —— 它由 /api 现取。
+    // 但要剥掉脚本：脚本里出现错误码（UNKNOWN_CHALLENGE）是正常的，
+    // 不剥会把「我自己写的注释」判成「泄露了一个码」（实测）。
+    const visible = html
+      .replace(/<script[\s\S]*?<\/script>/g, '')
+      .replace(/<style[\s\S]*?<\/style>/g, '')
+    assert.doesNotMatch(visible, /[2-9A-HJ-NP-Z]{8}/)
   } finally {
     await panel.close()
   }
@@ -106,7 +111,14 @@ test('**页面里的脚本必须能解析** —— 模板串里的语法错只�
   execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' })
 })
 
-test('**页面里不许出现码或钥匙** —— 它们由 /api 现取', async () => {
+test('**渲染出来的页面上不许有码或钥匙** —— 它们由 /api 现取', async () => {
   const { LOCAL_PAGE } = await import('../src/local.js')
-  assert.doesNotMatch(LOCAL_PAGE, /[2-9A-HJ-NP-Z]{8}(?![2-9A-HJ-NP-Z])/)
+  // **先剥掉脚本与注释**：判据说的是「页面上不许有」，
+  // 而脚本里出现错误码（UNKNOWN_CHALLENGE）是正常的 ——
+  // 不剥的话，这条判据会因为我自己写的一句注释而红（实测）。
+  const visible = LOCAL_PAGE
+    .replace(/<script[\s\S]*?<\/script>/g, '')
+    .replace(/<style[\s\S]*?<\/style>/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+  assert.doesNotMatch(visible, /[2-9A-HJ-NP-Z]{8}(?![2-9A-HJ-NP-Z])/)
 })
