@@ -41,7 +41,9 @@ import {
  *   收到请求时调它。返回值会被包成一个成功的回应。
  * @param {(m: string) => void} [options.log]
  */
-export async function serveStream(stream, { staticKeyPair, onRequest, proxy, log = () => {} }) {
+export async function serveStream(stream, {
+  staticKeyPair, onRequest, proxy, authenticator, log = () => {},
+}) {
   const reader = new ChunkReader(stream)
 
   // ── ① 握手 ────────────────────────────────────────────────
@@ -65,6 +67,41 @@ export async function serveStream(stream, { staticKeyPair, onRequest, proxy, log
   })
 
   // ── ③ 消息 ────────────────────────────────────────────────
+  //
+  // **第一件事必须是身份。** 没验过之前，什么都不做 ——
+  // 否则「验了但晚了一步」等于没验。
+  let clientId = null
+  if (authenticator !== undefined) {
+    const firstMsg = await reader.readChunk()
+    if (firstMsg === null) return
+    let proof
+    try {
+      const msg = decodeMessage(await layer.open(firstMsg))
+      if (msg.op !== 'auth') throw new Error('AUTH_FIRST')
+      proof = msg.body ?? new Uint8Array(0)
+    } catch (e) {
+      log(`第一条不是身份：${e.message}`)
+      stream.write(encodeChunk(await layer.seal(encodeResponse({
+        id: 0, ok: false, ...errorBody('UNAUTHENTICATED', e.message),
+      }))))
+      return
+    }
+    const verdict = authenticator.verifyProof(handshake.handshakeHash, proof)
+    if (verdict.ok !== true) {
+      log(`身份没通过：${verdict.code}`)
+      stream.write(encodeChunk(await layer.seal(encodeResponse({
+        id: 0, ok: false, ...errorBody('UNAUTHENTICATED', verdict.code), raw: verdict.code,
+      }))))
+      return
+    }
+    clientId = verdict.clientId
+    log(`身份通过：${clientId.slice(0, 8)}…`)
+    // **回一条"通过了"** —— 客户端要能区分「主机没说话」与「主机认了我」
+    stream.write(encodeChunk(await layer.seal(encodeResponse({
+      id: 0, ok: true, body: new Uint8Array(0),
+    }))))
+  }
+
   for (;;) {
     const chunk = await reader.readChunk()
     if (chunk === null) return // 对端关掉了 —— 正常结束
