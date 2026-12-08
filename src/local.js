@@ -1,0 +1,137 @@
+/**
+ * 主机的**本地面板** —— 那个「本地服务端组件」。
+ *
+ * ## 为什么它必须是本地的
+ *
+ * ```
+ * 绑定 = 给一个客户端放行
+ *         ↓
+ * 而放行的凭据不能从中继那边来 —— 中继不该能放行任何人
+ *         ↓
+ * 所以这件事只能发生在这台机器上：一个只听 127.0.0.1 的端口
+ * ```
+ *
+ * ## 它同时是 WebAuthn 唯一能落地的地方
+ *
+ * ```
+ * WebAuthn 要求 RP ID 与 origin 对得上
+ *         ↓
+ * 在中继域名上做，证明的是"我能通过中继"
+ *         ↓
+ * 而 `127.0.0.1` 本身就是可信来源 —— 浏览器认它，
+ * 于是这里能跑真正的 passkey ceremony
+ * ```
+ *
+ * **注意：面板不监听 0.0.0.0。** 它不是给局域网用的，是给坐在这台机器前的人用的。
+ */
+import { createServer } from 'node:http'
+
+export const LOCAL_PAGE = `<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ajar · 本机</title>
+<style>
+ :root{color-scheme:dark}
+ body{font:16px/1.7 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1.25rem;
+      background:#111;color:#eee}
+ h1{font-size:1.4rem;margin-bottom:.25rem}
+ .sub{color:#888;margin-top:0}
+ .card{background:#191919;border:1px solid #2a2a2a;border-radius:.75rem;padding:1.25rem;margin:1.5rem 0}
+ code{font:1.6rem/1 ui-monospace,monospace;letter-spacing:.3em;background:#000;
+      padding:.6rem .8rem;border-radius:.5rem;display:inline-block}
+ button{font:15px system-ui;padding:.5rem 1.1rem;border-radius:.5rem;border:1px solid #444;
+        background:#222;color:#eee;cursor:pointer}
+ button:hover{background:#2c2c2c}
+ .muted{color:#888;font-size:.9rem}
+ ul{list-style:none;padding:0}
+ li{padding:.35rem 0;border-bottom:1px solid #222;font-family:ui-monospace,monospace;font-size:.85rem}
+</style>
+<h1>ajar</h1>
+<p class="sub">本机 —— 这台主机的门。</p>
+
+<div class="card">
+  <p><strong>绑定一个新客户端</strong></p>
+  <p class="muted">在客户端那边打开绑定页，把下面这串填进去。</p>
+  <p><button id="issue">发一个码</button> <code id="code">········</code></p>
+  <p class="muted" id="ttl"></p>
+</div>
+
+<div class="card">
+  <p><strong>已经放行的客户端</strong></p>
+  <ul id="keys"><li class="muted">读不到</li></ul>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id)
+
+$('issue').addEventListener('click', async () => {
+  const res = await fetch('/api/issue', { method: 'POST' })
+  const body = await res.json()
+  if (body.code === undefined) { $('ttl').textContent = '发不出来：' + (body.error ?? '未知'); return }
+  $('code').textContent = body.code
+  const mins = Math.round((body.expiresAt - Date.now()) / 60000)
+  $('ttl').textContent = \`\${mins} 分钟内有效，只能用一次。\`
+})
+
+async function refresh() {
+  const res = await fetch('/api/keys')
+  const body = await res.json()
+  const list = $('keys')
+  list.replaceChildren()
+  if ((body.keys ?? []).length === 0) {
+    list.innerHTML = '<li class="muted">还没有</li>'
+    return
+  }
+  for (const k of body.keys) {
+    const li = document.createElement('li')
+    li.textContent = k
+    list.append(li)
+  }
+}
+refresh()
+</script>`
+
+/**
+ * 起一个本地面板。
+ *
+ * @param {object} options
+ * @param {object} options.pairing   来自 `createPairing`：它管码与名单
+ * @param {string} [options.hostPublic] 主机的公钥（base64）—— 客户端要记住它
+ * @param {(line: string) => void} [options.log]
+ */
+export async function startLocalPanel({ pairing, hostPublic, host = '127.0.0.1', port = 0, log = () => {} }) {
+  const server = createServer((req, res) => {
+    const send = (code, body, type = 'application/json; charset=utf-8') => {
+      res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' })
+      res.end(typeof body === 'string' ? body : JSON.stringify(body))
+    }
+
+    if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
+      return send(200, LOCAL_PAGE, 'text/html; charset=utf-8')
+    }
+
+    // **只有这个端口能发码。** 中继那边没有这条路径，也不该有。
+    if (req.method === 'POST' && req.url === '/api/issue') {
+      const { code, expiresAt } = pairing.issue()
+      log('发了一个码')
+      return send(200, { code, expiresAt })
+    }
+
+    if (req.method === 'GET' && req.url === '/api/keys') {
+      return send(200, { keys: pairing.list(), hostPublic: hostPublic ?? null })
+    }
+
+    send(404, { error: 'not found' })
+  })
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, resolve)
+  })
+
+  return {
+    port: server.address().port,
+    url: `http://${host}:${server.address().port}/`,
+    async close() { await new Promise((r) => server.close(r)) },
+  }
+}

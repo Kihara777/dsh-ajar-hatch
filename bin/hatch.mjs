@@ -17,6 +17,7 @@ import { createAuthenticator } from '../src/auth.js'
 import { createPairing } from '../src/pairing.js'
 import { encodePublic, base64Encode } from '@kihara777/dsh-ajar-seam'
 import { loadOrCreateHostKey } from '../src/hostkey.js'
+import { startLocalPanel } from '../src/local.js'
 
 const need = (name) => {
   const v = process.env[name]
@@ -48,6 +49,18 @@ const authenticator = createAuthenticator({
 
 const proxy = createProxy({ target: need('AJAR_DSH') })
 
+// **本地面板** —— 坐在这台机器前的人从这里发码。
+// 它只听 127.0.0.1：那不是给局域网用的，是给「位置」这道门用的。
+const panel = await startLocalPanel({
+  pairing,
+  hostPublic: base64Encode(encodePublic(staticKeyPair)),
+  port: Number(process.env.AJAR_PANEL_PORT ?? 0),
+  log,
+})
+log(`本地面板：${panel.url}`)
+
+// **面板先起，中继后连。** 中继连不上的时候恰恰最需要它 ——
+// 那正是"要发个码看看是不是钥匙的问题"的时候（实测：先连后起会连面板都看不到）。
 const host = await connectHost({
   lodgeUrl: need('AJAR_LODGE'),
   hostId: need('AJAR_HOST_ID'),
@@ -62,7 +75,7 @@ const host = await connectHost({
 
 log('在等客户端')
 
-const bye = async () => { await host.close(); process.exit(0) }
+const bye = async () => { await panel.close(); await host.close(); process.exit(0) }
 process.on('SIGTERM', bye)
 process.on('SIGINT', bye)
 // **这个库会把断开变成流上的错误** —— 兜底，别让一次断开带走进程
