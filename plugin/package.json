@@ -1,0 +1,23 @@
+{
+  "name": "@kihara777/dsh-ajar-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ajar 的本地面板入口：侧栏那个按钮 + 面板代理。",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-runtime"
+      ],
+      "platform": "web"
+    }
+  }
+}
