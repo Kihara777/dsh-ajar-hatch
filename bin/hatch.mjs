@@ -70,7 +70,19 @@ log(`本地面板：${panel.url}`)
 
 // **面板先起，中继后连。** 中继连不上的时候恰恰最需要它 ——
 // 那正是"要发个码看看是不是钥匙的问题"的时候（实测：先连后起会连面板都看不到）。
-const host = await connectHost({
+/**
+ * **连中继要一直重试，而不是失败就死。**
+ *
+ * 先前这里是 `await connectHost(...)` —— 中继不在时它抛异常，整个进程退出，
+ * **连本地面板都没了**。而那恰恰是最需要面板的时候：
+ * 「看看主机公钥对不对、发个码试试」都在这时候做。
+ *
+ * 所以：面板先起（上面），连接退化成一条**会自己重试的后台循环**。
+ */
+let host = null
+let stopping = false
+
+const connectOptions = {
   lodgeUrl: need('AJAR_LODGE'),
   hostId: need('AJAR_HOST_ID'),
   ca: process.env.AJAR_CA === undefined ? undefined : readFileSync(process.env.AJAR_CA),
@@ -80,11 +92,34 @@ const host = await connectHost({
       .catch((e) => log(`连接结束：${e.message}`))
   },
   log,
-})
+}
 
-log('在等客户端')
+async function connectForever() {
+  let attempt = 0
+  while (!stopping) {
+    try {
+      host = await connectHost(connectOptions)
+      attempt = 0
+      log('在等客户端')
+      return
+    } catch (e) {
+      attempt += 1
+      // **退避，但封顶** —— 中继恢复时不该等很久才连上
+      const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))
+      log(`连不上中继（第 ${attempt} 次）：${e.message} —— ${Math.round(delay / 1000)} 秒后重试`)
+      await new Promise((r) => setTimeout(r, delay))
+    }
+  }
+}
 
-const bye = async () => { await panel.close(); await host.close(); process.exit(0) }
+void connectForever()
+
+const bye = async () => {
+  stopping = true
+  await panel.close()
+  try { await host?.close() } catch { /* 可能根本没连上 */ }
+  process.exit(0)
+}
 process.on('SIGTERM', bye)
 process.on('SIGINT', bye)
 // **这个库会把断开变成流上的错误** —— 兜底，别让一次断开带走进程
