@@ -18,6 +18,7 @@ import { createPairing } from '../src/pairing.js'
 import { encodePublic, base64Encode } from '@kihara777/dsh-ajar-seam'
 import { loadOrCreateHostKey } from '../src/hostkey.js'
 import { startLocalPanel } from '../src/local.js'
+import { createCredentialStore } from '../src/credential.js'
 
 const need = (name) => {
   const v = process.env[name]
@@ -34,6 +35,12 @@ const log = (m) => console.log(`[hatch] ${m}`)
 // 而症状只是"连不上"—— 看不出是钥匙换了。
 const staticKeyPair = loadOrCreateHostKey(need('AJAR_STATE_DIR'))
 log(`主机公钥：${base64Encode(encodePublic(staticKeyPair))}`)
+
+// **钥匙的记录**：只有一个文件，而它没了就等于回到「只需要本机的码」。
+const credentials = createCredentialStore(
+  process.env.AJAR_CREDENTIAL_FILE ?? `${process.env.AJAR_STATE_DIR}/credential.json`,
+  log,
+)
 
 const pairing = createPairing({
   storePath: process.env.AJAR_KEYS_FILE,
@@ -53,6 +60,8 @@ const proxy = createProxy({ target: need('AJAR_DSH') })
 // 它只听 127.0.0.1：那不是给局域网用的，是给「位置」这道门用的。
 const panel = await startLocalPanel({
   pairing,
+  // **那把钥匙的记录** —— 有它之后，发码要先按一下。
+  credentials,
   hostPublic: base64Encode(encodePublic(staticKeyPair)),
   port: Number(process.env.AJAR_PANEL_PORT ?? 0),
   log,
