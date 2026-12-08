@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+/**
+ * 主机那一边的入口。
+ *
+ * ```
+ * ajar-hatch            连上中继，开始接客
+ * ajar-hatch-pair       发一个绑定码（另一个进程，共用同一份名单）
+ * ```
+ *
+ * **配置全走环境变量** —— 它跑在一台主机的服务里，不该读配置文件。
+ */
+import { readFileSync } from 'node:fs'
+import { connectHost } from '../src/host.js'
+import { serveStream } from '../src/session.js'
+import { createProxy } from '../src/proxy.js'
+import { createAuthenticator } from '../src/auth.js'
+import { createPairing } from '../src/pairing.js'
+import { encodePublic, base64Encode } from '@kihara777/dsh-ajar-seam'
+import { loadOrCreateHostKey } from '../src/hostkey.js'
+
+const need = (name) => {
+  const v = process.env[name]
+  if (v === undefined || v === '') {
+    console.error(`缺 ${name} —— hatch 不会猜中继地址或证书。`)
+    process.exit(1)
+  }
+  return v
+}
+
+const log = (m) => console.log(`[hatch] ${m}`)
+
+// **主机的静态密钥必须活过重启。** 换了它，所有绑过定的客户端都会连不上，
+// 而症状只是"连不上"—— 看不出是钥匙换了。
+const staticKeyPair = loadOrCreateHostKey(need('AJAR_STATE_DIR'))
+log(`主机公钥：${base64Encode(encodePublic(staticKeyPair))}`)
+
+const pairing = createPairing({
+  storePath: process.env.AJAR_KEYS_FILE,
+  pendingPath: process.env.AJAR_PENDING_FILE,
+  log,
+})
+
+const authenticator = createAuthenticator({
+  allow: (b64) => pairing.has(b64),
+  statePath: process.env.AJAR_SEQ_FILE,
+  log,
+})
+
+const proxy = createProxy({ target: need('AJAR_DSH') })
+
+const host = await connectHost({
+  lodgeUrl: need('AJAR_LODGE'),
+  hostId: need('AJAR_HOST_ID'),
+  ca: process.env.AJAR_CA === undefined ? undefined : readFileSync(process.env.AJAR_CA),
+  rejectUnauthorized: process.env.AJAR_INSECURE !== '1',
+  onStream: (stream) => {
+    void serveStream(stream, { staticKeyPair, authenticator, pairing, proxy, log })
+      .catch((e) => log(`连接结束：${e.message}`))
+  },
+  log,
+})
+
+log('在等客户端')
+
+const bye = async () => { await host.close(); process.exit(0) }
+process.on('SIGTERM', bye)
+process.on('SIGINT', bye)
+// **这个库会把断开变成流上的错误** —— 兜底，别让一次断开带走进程
+process.on('unhandledRejection', (e) => {
+  log(`未处理的 rejection：${e instanceof Error ? e.message : String(e)}`)
+})
