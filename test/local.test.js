@@ -88,3 +88,25 @@ test('不存在的路径 → 404，而且不泄露它有哪些路径', async () 
     await panel.close()
   }
 })
+
+test('**页面里的脚本必须能解析** —— 模板串里的语法错只会静默发生', async () => {
+  // 这一条是补的：面板的 JS 写在模板串里，而**它坏了没有任何东西会红** ——
+  // 页面照样 200，只是所有按钮都不响应。实测过太多次这类。
+  const { LOCAL_PAGE } = await import('../src/local.js')
+  const m = LOCAL_PAGE.match(/<script type="module">([\s\S]*?)<\/script>/)
+  assert.ok(m !== null, '页面里没有 module 脚本')
+  // `node --check` 只验语法，不执行 —— 正好是我们想要的
+  const { execFileSync } = await import('node:child_process')
+  const { writeFileSync, mkdtempSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'ajar-page-'))
+  const file = join(dir, 'page.mjs')
+  writeFileSync(file, m[1])
+  execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' })
+})
+
+test('**页面里不许出现码或钥匙** —— 它们由 /api 现取', async () => {
+  const { LOCAL_PAGE } = await import('../src/local.js')
+  assert.doesNotMatch(LOCAL_PAGE, /[2-9A-HJ-NP-Z]{8}(?![2-9A-HJ-NP-Z])/)
+})

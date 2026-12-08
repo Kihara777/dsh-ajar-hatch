@@ -40,23 +40,35 @@ export const LOCAL_PAGE = `<!doctype html>
       background:#111;color:#eee}
  h1{font-size:1.4rem;margin-bottom:.25rem}
  .sub{color:#888;margin-top:0}
- .card{background:#191919;border:1px solid #2a2a2a;border-radius:.75rem;padding:1.25rem;margin:1.5rem 0}
+ .card{background:#191919;border:1px solid #2a2a2a;border-radius:.75rem;padding:1.25rem;margin:1.25rem 0}
  code{font:1.6rem/1 ui-monospace,monospace;letter-spacing:.3em;background:#000;
       padding:.6rem .8rem;border-radius:.5rem;display:inline-block}
  button{font:15px system-ui;padding:.5rem 1.1rem;border-radius:.5rem;border:1px solid #444;
         background:#222;color:#eee;cursor:pointer}
- button:hover{background:#2c2c2c}
+ button:hover:not(:disabled){background:#2c2c2c}
+ button:disabled{opacity:.4;cursor:not-allowed}
  .muted{color:#888;font-size:.9rem}
- ul{list-style:none;padding:0}
+ ul{list-style:none;padding:0;margin:.5rem 0}
  li{padding:.35rem 0;border-bottom:1px solid #222;font-family:ui-monospace,monospace;font-size:.85rem}
+ .bad{color:#f77}
+ .good{color:#7d7}
 </style>
 <h1>ajar</h1>
 <p class="sub">本机 —— 这台主机的门。</p>
 
 <div class="card">
+  <p><strong>钥匙</strong></p>
+  <p class="muted" id="keyState">读不到</p>
+  <p>
+    <button id="register" hidden>注册一把</button>
+    <button id="assert" hidden>按一下</button>
+  </p>
+</div>
+
+<div class="card">
   <p><strong>绑定一个新客户端</strong></p>
-  <p class="muted">在客户端那边打开绑定页，把下面这串填进去。</p>
-  <p><button id="issue">发一个码</button> <code id="code">········</code></p>
+  <p class="muted">在客户端那边打开绑定页,把下面这串填进去。</p>
+  <p><button id="issue" disabled>发一个码</button> <code id="code">········</code></p>
   <p class="muted" id="ttl"></p>
 </div>
 
@@ -67,31 +79,114 @@ export const LOCAL_PAGE = `<!doctype html>
 
 <script type="module">
 const $ = (id) => document.getElementById(id)
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+const unb64 = (str) => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+
+// **注册或按钥匙之后，服务端会记 60 秒的授权** —— 这一页靠它决定按钮亮不亮。
+let authorized = false
+
+async function refresh() {
+  const state = await (await fetch('/api/state')).json()
+  authorized = state.authorized === true
+
+  const keyState = $('keyState')
+  if (state.hasPasskey !== true) {
+    keyState.textContent = '还没有。注册一把之后,发码要先按它。'
+    keyState.className = 'muted'
+    $('register').hidden = false
+    $('assert').hidden = true
+  } else {
+    keyState.textContent = authorized ? '刚按过 —— 60 秒内可以发码。' : '已注册。发码前要先按一下。'
+    keyState.className = authorized ? 'good' : 'muted'
+    $('register').hidden = true
+    $('assert').hidden = false
+    $('assert').textContent = authorized ? '再按一下' : '按一下'
+  }
+  // **发码的按钮跟着授权走** —— 服务端也会拒,但界面上不该先骗人
+  $('issue').disabled = state.hasPasskey === true && !authorized
+
+  const list = $('keys')
+  list.replaceChildren()
+  if ((state.keys ?? []).length === 0) {
+    list.innerHTML = '<li class="muted">还没有</li>'
+  } else {
+    for (const k of state.keys) {
+      const li = document.createElement('li')
+      li.textContent = k
+      list.append(li)
+    }
+  }
+}
+
+$('register').addEventListener('click', async () => {
+  const fail = (m) => { $('keyState').textContent = m; $('keyState').className = 'bad' }
+  try {
+    const opts = await (await fetch('/api/register/options', { method: 'POST' })).json()
+    if (opts.publicKey === undefined) return fail('发不出选项：' + (opts.error ?? '未知'))
+    const pk = opts.publicKey
+    pk.challenge = unb64(pk.challenge)
+    pk.user.id = unb64(pk.user.id)
+
+    const cred = await navigator.credentials.create({ publicKey: pk })
+    if (cred === null) return fail('没有拿到钥匙')
+
+    const res = await fetch('/api/register/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge: opts.publicKey.challenge,
+        clientDataJSON: b64(cred.response.clientDataJSON),
+        attestationObject: b64(cred.response.attestationObject),
+      }),
+    })
+    const body = await res.json()
+    if (body.ok !== true) return fail('注册没通过：' + (body.error ?? '未知'))
+    await refresh()
+  } catch (e) {
+    fail('注册出错：' + (e.message ?? e))
+  }
+})
+
+$('assert').addEventListener('click', async () => {
+  const fail = (m) => { $('keyState').textContent = m; $('keyState').className = 'bad' }
+  try {
+    const opts = await (await fetch('/api/auth/options', { method: 'POST' })).json()
+    if (opts.publicKey === undefined) return fail('发不出选项：' + (opts.error ?? '未知'))
+    const pk = opts.publicKey
+    pk.challenge = unb64(pk.challenge)
+    pk.allowCredentials = (pk.allowCredentials ?? []).map((c) => ({ ...c, id: unb64(c.id) }))
+
+    const cred = await navigator.credentials.get({ publicKey: pk })
+    if (cred === null) return fail('没有按到')
+
+    const res = await fetch('/api/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge: opts.publicKey.challenge,
+        clientDataJSON: b64(cred.response.clientDataJSON),
+        authenticatorData: b64(cred.response.authenticatorData),
+        signature: b64(cred.response.signature),
+      }),
+    })
+    const body = await res.json()
+    if (body.ok !== true) return fail('没通过：' + (body.error ?? '未知'))
+    await refresh()
+  } catch (e) {
+    fail('验签出错：' + (e.message ?? e))
+  }
+})
 
 $('issue').addEventListener('click', async () => {
   const res = await fetch('/api/issue', { method: 'POST' })
   const body = await res.json()
-  if (body.code === undefined) { $('ttl').textContent = '发不出来：' + (body.error ?? '未知'); return }
-  $('code').textContent = body.code
-  const mins = Math.round((body.expiresAt - Date.now()) / 60000)
-  $('ttl').textContent = \`\${mins} 分钟内有效，只能用一次。\`
-})
-
-async function refresh() {
-  const res = await fetch('/api/keys')
-  const body = await res.json()
-  const list = $('keys')
-  list.replaceChildren()
-  if ((body.keys ?? []).length === 0) {
-    list.innerHTML = '<li class="muted">还没有</li>'
+  if (body.code === undefined) {
+    $('ttl').textContent = body.error === 'UNAUTHORIZED' ? '先按一下你的钥匙。' : '发不出来：' + (body.error ?? '未知')
     return
   }
-  for (const k of body.keys) {
-    const li = document.createElement('li')
-    li.textContent = k
-    list.append(li)
-  }
-}
+  $('code').textContent = body.code
+  const mins = Math.round((body.expiresAt - Date.now()) / 60000)
+  $('ttl').textContent = mins + ' 分钟内有效,只能用一次。'
+})
+
 refresh()
 </script>`
 
