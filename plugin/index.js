@@ -42,6 +42,7 @@
  * 所以在插件层再加一道位置判断，不是安全，是**过度处置**：
  * 它挡住的是"我自己"，而真正的边界在上一层。**删掉。**
  */
+import { hostname } from 'node:os'
 import { loadOrCreateHostKey } from '../src/hostkey.js'
 import { createPairing } from '../src/pairing.js'
 import { encodePublic, base64Encode } from '@kihara777/dsh-ajar-seam'
@@ -58,27 +59,45 @@ const PANEL = `<!doctype html>
 <title>ajar · 本机</title>
 <style>
  :root{color-scheme:dark}
- body{font:16px/1.7 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1.25rem;background:#111;color:#eee}
+ body{font:16px/1.7 system-ui,sans-serif;max-width:34rem;margin:2.5rem auto;padding:0 1.25rem;background:#111;color:#eee}
  h1{font-size:1.4rem;margin-bottom:.25rem} .sub{color:#888;margin-top:0}
- .card{background:#191919;border:1px solid #2a2a2a;border-radius:.75rem;padding:1.25rem;margin:1.25rem 0}
- code{font:1.6rem/1 ui-monospace,monospace;letter-spacing:.3em;background:#000;padding:.6rem .8rem;border-radius:.5rem;display:inline-block}
+ .card{background:#191919;border:1px solid #2a2a2a;border-radius:.75rem;padding:1.1rem 1.25rem;margin:1rem 0}
+ dl{display:grid;grid-template-columns:auto 1fr;gap:.35rem 1rem;margin:0}
+ dt{color:#888;font-size:.9rem} dd{margin:0;word-break:break-word}
+ code{font:1.5rem/1 ui-monospace,monospace;letter-spacing:.3em;background:#000;padding:.6rem .8rem;border-radius:.5rem;display:inline-block}
  button{font:15px system-ui;padding:.5rem 1.1rem;border-radius:.5rem;border:1px solid #444;background:#222;color:#eee;cursor:pointer}
+ button.small{font-size:12px;padding:.25rem .6rem;margin-top:.5rem}
  .muted{color:#888;font-size:.9rem} .bad{color:#f66}
+ details{margin-top:.75rem} summary{cursor:pointer;color:#888;font-size:.9rem}
+ .mono{font:12px ui-monospace,monospace;word-break:break-all;color:#888}
+ ul{padding-left:1.1rem;margin:.4rem 0}
 </style>
 <h1>远程访问</h1>
-<p class="sub">绑定只在这台机器上发生 —— 那是位置，不是密码。</p>
+<p class="sub">绑定发生在这台机器上 —— 那是位置，不是密码。</p>
+
 <div class="card">
-  <p class="muted">这台主机的公钥</p>
-  <div id="pub" class="muted" style="word-break:break-all;font:12px ui-monospace,monospace">…</div>
+  <dl>
+    <dt>主机</dt><dd id="host">…</dd>
+    <dt>中继</dt><dd id="lodge">…</dd>
+    <dt>已绑定</dt><dd id="count">…</dd>
+    <dt>指纹</dt><dd id="fp" class="mono">…</dd>
+  </dl>
+  <details>
+    <summary>完整公钥（脚本要用时复制）</summary>
+    <p class="mono" id="pub">…</p>
+    <button class="small" id="copy">复制</button>
+  </details>
 </div>
+
 <div class="card">
-  <p>要放一个新的客户端进来，发一个码：</p>
-  <p><button id="issue">发码</button></p>
+  <p>要放一个新的客户端进来：</p>
+  <p><button id="issue">发一个码</button></p>
   <div id="code"></div>
-  <p class="muted">码 5 分钟有效，一次性。把它填到那台设备的面板里。</p>
+  <p class="muted">码 5 分钟有效，一次性。</p>
 </div>
+
 <div class="card">
-  <p class="muted">已经在名单上的钥匙</p>
+  <p class="muted">名单上的钥匙</p>
   <ul id="keys"></ul>
 </div>
 <script type="module">
@@ -86,11 +105,18 @@ const $ = (id) => document.getElementById(id)
 const api = (p, init) => fetch('/api/ajar/' + p, init).then((r) => r.json())
 try {
   const s = await api('state')
+  $('host').textContent = s.hostName ?? '（这台机器）'
+  $('lodge').textContent = s.lodgeUrl === '' ? '还没配' : s.lodgeUrl
+  $('count').textContent = s.keys.length === 0 ? '还没有' : s.keys.length + ' 台设备'
+  $('fp').textContent = s.fingerprint
   $('pub').textContent = s.hostPublic
+  $('copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(s.hostPublic); $('copy').textContent = '已复制' } catch { $('copy').textContent = '复制失败' }
+  })
   $('keys').replaceChildren(...(s.keys.length === 0
     ? [Object.assign(document.createElement('li'), { textContent: '（还没有 —— 这正是要发码的时候）' })]
     : s.keys.map((k) => Object.assign(document.createElement('li'), { textContent: k.slice(0, 16) + '…' }))))
-} catch (e) { $('pub').textContent = '读不到：' + e.message }
+} catch (e) { $('host').textContent = '读不到：' + e.message }
 $('issue').addEventListener('click', async () => {
   try {
     const r = await api('issue', { method: 'POST' })
@@ -112,6 +138,17 @@ export function apply(ctx, config = {}) {
 
   const keyPair = loadOrCreateHostKey(stateDir)
   const hostPublic = base64Encode(encodePublic(keyPair))
+  // **面板上给人看的是这三样，不是那串 blob。**
+  //
+  // 完整公钥有 200 多个字符，人读不了、也不会去比 —— 它唯一的用途是拼进
+  // boot URL，而那份值由 hatch 的面板给。所以这里只显示**指纹**（前 8 + 后 4，
+  // 够核对"是不是这台机器"），完整值收在「展开」里，要复制就点一下。
+  //
+  // 「中继」与「主机名」是配置/系统里的现成事实；**连接有没有通，这一层不知道**
+  // —— 那是 hatch 进程的状态，而它不写状态文件。不显示，也不假装知道。
+  const hostName = String(config.hostName ?? hostname())
+  const lodgeUrl = String(config.lodgeUrl ?? '')
+  const fingerprint = hostPublic.slice(0, 8) + '…' + hostPublic.slice(-4)
   // **和 hatch 用同一份文件**：名单在 keys.json，码在 pending.json，
   // 而那正是 pairing.js 允许"发码与验码不是同一个进程"的地方。
   const pairing = createPairing({
@@ -151,7 +188,7 @@ export function apply(ctx, config = {}) {
 
   const disposeState = route('/api/ajar/state', (req, res) => {
     if (req.method !== 'GET') return json(res, 405, { error: '只接 GET' })
-    return json(res, 200, { hostPublic, keys: pairing.list() })
+    return json(res, 200, { hostName, lodgeUrl, fingerprint, hostPublic, keys: pairing.list() })
   })
 
   const disposeIssue = route('/api/ajar/issue', (req, res) => {
