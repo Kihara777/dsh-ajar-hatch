@@ -18,6 +18,7 @@ import { createPairing } from '../src/pairing.js'
 import { encodePublic, base64Encode } from '@kihara777/dsh-ajar-seam'
 import { loadOrCreateHostKey } from '../src/hostkey.js'
 import { startLocalPanel } from '../src/local.js'
+import { reconnectLoop } from '../src/reconnect.js'
 import { createCredentialStore } from '../src/credential.js'
 
 const need = (name) => {
@@ -94,25 +95,24 @@ const connectOptions = {
   log,
 }
 
-async function connectForever() {
-  let attempt = 0
-  while (!stopping) {
-    try {
-      host = await connectHost(connectOptions)
-      attempt = 0
-      log('在等客户端')
-      return
-    } catch (e) {
-      attempt += 1
-      // **退避，但封顶** —— 中继恢复时不该等很久才连上
-      const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5))
-      log(`连不上中继（第 ${attempt} 次）：${e.message} —— ${Math.round(delay / 1000)} 秒后重试`)
-      await new Promise((r) => setTimeout(r, delay))
+// **重连在 src/reconnect.js 里**，判据在 test/reconnect.test.js。
+// 原来这里是内联的 while 循环，而它连上之后 `return` —— 于是重连只覆盖
+// 「第一次连不上」，**连上之后再断（中继重启、网络抖、合盖）就永远接不回来**。
+void reconnectLoop({
+  connect: async () => {
+    host = await connectHost(connectOptions)
+    log('在等客户端')
+    return {
+      // 断开有两条路：正常 close 与 error —— 两个都得算「这一条结束了」
+      closed: new Promise((resolve) => {
+        host.session.once('close', resolve)
+        host.session.once('error', resolve)
+      }),
     }
-  }
-}
-
-void connectForever()
+  },
+  log,
+  isStopped: () => stopping,
+})
 
 const bye = async () => {
   stopping = true
