@@ -29,13 +29,18 @@
  *
  * **没有代理，也没有第二个端口。**
  *
- * ## 「位置」那道门
+ * ## 安全边界就是 dsh 自己（2026-12-08 她定的）
  *
- * 发码这件事只该发生在这台机器前。旧插件靠 `requireLoopback`，这里同样：
- * 源地址是回环 **且** Host 头是本机，缺一条就 403。
+ * 第一版我在这里又加了一道「位置」：源地址回环 **且** Host 头是 `127.0.0.1`。
+ * 结果把本机用 `harukax.lan` 访问的人挡在外面 —— 而**这道门本来就重复了**：
  *
- * 为什么连 Host 头也要判：dsh 绑在 `harukax.lan` 上时，那个名字从别的机器
- * 也解析得到 —— **它证明不了"坐在这台机器前"**。
+ * ```
+ * 这是 dsh 的 API 流 → 能打到这些路由的人，已经过了 dsh 自己的认证
+ * 而 hatch 那条隧道也是转发到 dsh 的 → 远程用户同样要登录
+ * ```
+ *
+ * 所以在插件层再加一道位置判断，不是安全，是**过度处置**：
+ * 它挡住的是"我自己"，而真正的边界在上一层。**删掉。**
  */
 import { loadOrCreateHostKey } from '../src/hostkey.js'
 import { createPairing } from '../src/pairing.js'
@@ -46,8 +51,6 @@ export const name = 'ajar'
 // **数组形态**（对象形态在这个版本上会永远 pending，2026-11-28 踩过四次）。
 // 而且必须带上 `connection` —— `webServer` 是由它那条链路带出来的。
 export const inject = ['connection', 'webServer']
-
-const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 const PANEL = `<!doctype html>
 <meta charset="utf-8">
@@ -116,13 +119,6 @@ export function apply(ctx, config = {}) {
     pendingPath: `${stateDir}/pending.json`,
   })
 
-  function isLocal(req) {
-    const ip = req.socket?.remoteAddress ?? ''
-    if (!LOOPBACK.has(ip)) return false
-    const hostName = String(req.headers.host ?? '').split(':')[0]
-    return hostName === '127.0.0.1' || hostName === 'localhost'
-  }
-
   const json = (res, status, body) => {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(JSON.stringify(body))
@@ -131,10 +127,9 @@ export function apply(ctx, config = {}) {
   const disposePanel = webServer.register({
     kind: 'exact',
     path: '/api/ajar/panel',
-    // **匿名**：跨站跳回来时浏览器不一定带 cookie，而这一页里没有秘密数据。
-    auth: 'anonymous',
+    // **要登录** —— 边界就是 dsh 的认证（见文件头）。
+    auth: 'required',
     handler: (req, res) => {
-      if (!isLocal(req)) { res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('面板只在这台机器上打开。\n') }
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
       res.end(PANEL)
     },
@@ -146,9 +141,6 @@ export function apply(ctx, config = {}) {
     // **要求登录**：它能发码，等于能放一个新的客户端进来。
     auth: 'required',
     handler: (req, res) => {
-      // **位置的门**：即使登录了，发码也只能在这台机器前。
-      // 少了这条，从远程隧道里也能给自己放行 —— 那这道门就没了。
-      if (!isLocal(req)) return json(res, 403, { error: '这一步只在这台机器上做' })
       const p = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/api\/ajar\//, '')
       if (p === 'state' && req.method === 'GET') {
         return json(res, 200, { hostPublic, keys: pairing.list() })
