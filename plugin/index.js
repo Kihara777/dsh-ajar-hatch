@@ -42,6 +42,7 @@
  * 所以在插件层再加一道位置判断，不是安全，是**过度处置**：
  * 它挡住的是"我自己"，而真正的边界在上一层。**删掉。**
  */
+import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
 import { loadOrCreateHostKey } from '../src/hostkey.js'
 import { createPairing } from '../src/pairing.js'
@@ -79,6 +80,7 @@ const PANEL = `<!doctype html>
   <dl>
     <dt>主机</dt><dd id="host">…</dd>
     <dt>中继</dt><dd id="lodge">…</dd>
+    <dt>hatch</dt><dd id="hatch">…</dd>
     <dt>已绑定</dt><dd id="count">…</dd>
     <dt>指纹</dt><dd id="fp" class="mono">…</dd>
   </dl>
@@ -107,6 +109,14 @@ try {
   const s = await api('state')
   $('host').textContent = s.hostName ?? '（这台机器）'
   $('lodge').textContent = s.lodgeUrl === '' ? '还没配' : s.lodgeUrl
+  // **hatch 的状态现在读得到** —— 它是插件的子进程，日志就在手上。
+  // 之前这一格只能写"不知道"（另一个进程不写状态文件）。
+  const h = s.hatch ?? { running: false, lines: [] }
+  const 报到 = h.lines.some((l) => l.includes('已报到'))
+  const 重连 = h.lines.some((l) => l.includes('连不上') || l.includes('重连'))
+  $('hatch').textContent = h.running
+    ? (报到 ? '在跑，已连上中继' : 重连 ? '在跑，正在重连' : '在跑，还没报到')
+    : (h.lines.length === 0 ? '没起（没配 hatchBin？）' : '已经退出')
   $('count').textContent = s.keys.length === 0 ? '还没有' : s.keys.length + ' 台设备'
   $('fp').textContent = s.fingerprint
   $('pub').textContent = s.hostPublic
@@ -156,6 +166,43 @@ export function apply(ctx, config = {}) {
     pendingPath: `${stateDir}/pending.json`,
   })
 
+  // ── **hatch 跟着 dsh 一起起落** ────────────────────────────────
+  //
+  // 它不是一个独立服务：dsh 起来时它就在，dsh 停时它跟着走。
+  // 好处不只是"少一个单元" —— 它的 stdout 现在在我们手上，于是面板
+  // 终于能显示「中继连没连上」（之前那行只能写"还没配"，因为另一个进程不写状态文件）。
+  let hatch = null
+  const hatchLines = []
+  if (typeof config.hatchBin === 'string' && config.hatchBin !== '') {
+    try {
+      hatch = spawn(config.hatchBin, [], {
+        env: {
+          ...process.env,
+          AJAR_LODGE: String(config.lodgeUrl ?? ''),
+          AJAR_STATE_DIR: stateDir,
+          AJAR_HOST_ID: String(config.hostId ?? ''),
+          AJAR_DSH: String(config.dshUrl ?? 'http://127.0.0.1:8625'),
+          AJAR_PANEL_PORT: String(config.panelPort ?? 8610),
+          ...(config.insecure === true ? { AJAR_INSECURE: '1' } : {}),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const collect = (buf) => {
+        for (const line of String(buf).split('\n')) {
+          if (line.trim() === '') continue
+          hatchLines.push(line.trim())
+          if (hatchLines.length > 50) hatchLines.shift()
+        }
+      }
+      hatch.stdout.on('data', collect)
+      hatch.stderr.on('data', collect)
+      hatch.on('exit', (code) => collect(`（hatch 退出：${code}）`))
+    } catch (e) {
+      console.error('[ajar] 起不来 hatch：', e instanceof Error ? e.message : String(e))
+      hatch = null
+    }
+  }
+
   const json = (res, status, body) => {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(JSON.stringify(body))
@@ -188,7 +235,15 @@ export function apply(ctx, config = {}) {
 
   const disposeState = route('/api/ajar/state', (req, res) => {
     if (req.method !== 'GET') return json(res, 405, { error: '只接 GET' })
-    return json(res, 200, { hostName, lodgeUrl, fingerprint, hostPublic, keys: pairing.list() })
+    return json(res, 200, {
+      hostName, lodgeUrl, fingerprint, hostPublic,
+      keys: pairing.list(),
+      // **这两样只有在 hatch 是子进程时才存在** —— 而它现在是。
+      hatch: {
+        running: hatch !== null && hatch.exitCode === null,
+        lines: hatchLines.slice(-6),
+      },
+    })
   })
 
   const disposeIssue = route('/api/ajar/issue', (req, res) => {
@@ -201,5 +256,9 @@ export function apply(ctx, config = {}) {
     disposePanel?.()
     disposeState?.()
     disposeIssue?.()
+    // **dsh 停下时 hatch 也该停** —— 这就是「无感」的那一半。
+    if (hatch !== null) {
+      try { hatch.kill('SIGTERM') } catch { /* 已经没了 */ }
+    }
   })
 }
