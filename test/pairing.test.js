@@ -61,3 +61,37 @@ test('重复绑定是幂等的 —— 不会报错也不会多一条', () => {
   p.redeem(p.issue().code, KEY)
   assert.deepEqual(p.list(), [k])
 })
+
+// ── 跨进程：插件发的码，hatch 认不认 ─────────────────────────────
+//
+// 面板（dsh 插件）和 hatch 是**两个进程**，它们不通信，只共享 `pendingPath` 那个文件。
+// `pairing.js` 的注释允许这种用法，但在 2026-12-09 之前**没有人实测过** ——
+// 而它对不上时的症状是「填了码没用」，看起来像码错了，实际是两边没接上。
+test('**两个实例共用 pendingPath**：A 发的码 B 能认', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const tmp = mkdtempSync(join(tmpdir(), 'ajar-pairing-x-'))
+  try {
+    const pending = join(tmp, 'pending.json')
+    // A = 插件那一侧（只发码，没有名单）
+    const a = createPairing({ pendingPath: pending })
+    // B = hatch 那一侧（有名单，读同一个 pending）
+    const b = createPairing({ storePath: join(tmp, 'keys.json'), pendingPath: pending })
+
+    const { code } = a.issue()
+    const r = b.redeem(code, 'PUBKEY_FROM_A')
+    assert.equal(r.ok, true, 'hatch 没读到插件发的码')
+    // **名单里存的是 base64 编码后的公钥** —— 断言要还原，否则看到的是
+    // `UFVCS0VZX0ZST01fQQ==` 这种，像是"存错了"。
+    assert.equal(b.list().length, 1)
+    assert.equal(Buffer.from(b.list()[0], 'base64').toString(), 'PUBKEY_FROM_A')
+
+    // **一次性**：同一个码再用一次必须失败
+    const again = b.redeem(code, 'PUBKEY_SECOND')
+    assert.equal(again.ok, false)
+    assert.equal(again.code, 'NO_PAIRING_OPEN')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
