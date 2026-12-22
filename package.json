@@ -5,7 +5,7 @@
   "type": "module",
   "main": "src/host.js",
   "files": ["src", "docs"],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": { "node": ">=24" },
   "dependencies": {
     "@kihara777/dsh-ajar-seam": "file:../dsh-ajar-seam",
