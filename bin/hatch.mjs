@@ -90,6 +90,10 @@ const connectOptions = {
   ca: process.env.AJAR_CA === undefined ? undefined : readFileSync(process.env.AJAR_CA),
   rejectUnauthorized: process.env.AJAR_INSECURE !== '1',
   onStream: (stream) => {
+    // **流上的 error 必须有监听** —— 否则对端 reset 一下就是
+    // `Unhandled 'error' event` → 整个 hatch 进程崩（2026-12-25 实测：
+    // `Error: stream reset: 0` → node:events:505）。
+    stream.on('error', (e) => log(`流错误：${e.message}`))
     void serveStream(stream, { staticKeyPair, authenticator, pairing, proxy, log })
       .catch((e) => log(`连接结束：${e.message}`))
   },

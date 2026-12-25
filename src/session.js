@@ -143,7 +143,9 @@ export async function serveStream(stream, {
     } catch (e) {
       // **帧层或消息层不认，就断** —— 带着一条坏掉的通道继续跑，
       // 只会让后面的每一条都不可信。
-      log(`断开：${e.message}`)
+      let seq = "?"
+      try { seq = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength).getBigUint64(0, true).toString() } catch {}
+      log(`断开：${e.message}（seq=${seq} highest=${layer.highestReceived}）`)
       return
     }
 
