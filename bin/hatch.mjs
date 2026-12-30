@@ -44,8 +44,12 @@ const credentials = createCredentialStore(
 )
 
 const pairing = createPairing({
-  storePath: process.env.AJAR_KEYS_FILE,
-  pendingPath: process.env.AJAR_PENDING_FILE,
+  // **2026-12-30**：默认回落到 `AJAR_STATE_DIR` 下的文件 —— dsh 插件起的 hatch
+  // 只给 `AJAR_STATE_DIR`（不给 KEYS_FILE/PENDING_FILE），于是 pairing 退化成
+  // 内存模式：面板发的码它读不到（见 dsh-ajar-plugin 的 spawn env）。
+  // credential.json 本来就有同样的默认，这里补齐。
+  storePath: process.env.AJAR_KEYS_FILE ?? `${process.env.AJAR_STATE_DIR}/keys.json`,
+  pendingPath: process.env.AJAR_PENDING_FILE ?? `${process.env.AJAR_STATE_DIR}/pending.json`,
   log,
 })
 
