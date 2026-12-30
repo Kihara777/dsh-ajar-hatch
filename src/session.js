@@ -246,28 +246,20 @@ export async function serveStream(stream, {
     if (msg.op === 'http' && proxy !== undefined) {
       const httpReq = decodeHttpRequest(msg.body ?? new Uint8Array(0))
       try {
-        let bodyBytes = 0
-        let bodyChunks = 0
         await proxy.forwardStream(
           httpReq,
           async (head) => {
-            // **诊断**：/plugins 那些响应头（content-type 决定浏览器要不要执行阻塞 <script>）
-            log(`http head ${httpReq.method} ${String(httpReq.path).slice(0, 48)} → ${head.status} ct=${head.headers?.['content-type'] ?? '?'}`)
             // 第一块：头。**它带 more:true**，否则对面会以为到此为止
             stream.write(encodeChunk(await layer.seal(encodeResponse({
               id: msg.id, ok: true, more: true, body: encodeHttpResponse({ ...head, body: new Uint8Array(0) }),
             }))))
           },
           async (chunk) => {
-            bodyBytes += chunk.length
-            bodyChunks += 1
             stream.write(encodeChunk(await layer.seal(encodeResponse({
               id: msg.id, ok: true, more: true, body: chunk,
             }))))
           },
         )
-        // **诊断**：`/` 的 HTML body 有没有完整到（对照 dsh 直接 curl 的 57243B）
-        log(`http ${httpReq.method} ${String(httpReq.path).slice(0, 48)} → ${bodyBytes}B ${bodyChunks}块`)
         // 最后一块：**空 body 且 more:false** —— 到这里这条流才真的完了
         stream.write(encodeChunk(await layer.seal(encodeResponse({
           id: msg.id, ok: true, body: new Uint8Array(0),
